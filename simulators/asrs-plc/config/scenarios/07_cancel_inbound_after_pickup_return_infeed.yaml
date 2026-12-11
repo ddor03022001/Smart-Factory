@@ -1,0 +1,69 @@
+id: "07_cancel_inbound_after_pickup_return_infeed"
+name: "07 - Hủy nhập kho sau khi đã lấy hàng (Return_Infeed)"
+description: "Crane lấy xong hàng ở cổng nhập (Crane_ProductPresent=1) -> nhận Cancel_Request -> chuyển Return_Infeed trả về cổng nhập"
+reset_before_run: true
+time_scale: 5.0
+initial_state:
+  mode: "auto"
+  signals:
+    Infeed_RackPresent: true
+    Infeed_ProductPresent: true
+steps:
+  - name: "Gửi lệnh nhập kho tới dãy xa [5, 2, 4]"
+    delay_ms: 150
+    actions:
+      - type: set_signal
+        signal: StorageIn_Row
+        value: 5
+      - type: set_signal
+        signal: StorageIn_Rack
+        value: 2
+      - type: set_signal
+        signal: StorageIn_Level
+        value: 4
+      - type: set_signal
+        signal: StorageIn_Request
+        value: true
+  - name: "Chờ lấy hàng xong tại cổng nhập"
+    wait_for:
+      signal: StorageIn_CraneLoading_Done
+      equals: true
+      timeout_ms: 25000
+    actions:
+      - type: set_signal
+        signal: StorageIn_Request
+        value: false
+      - type: set_signal
+        signal: Cancel_Request
+        value: true
+  - name: "Chờ Cancel_Request_Ack = 1 và chuyển sang Return_Infeed_Active = 1"
+    wait_for:
+      signal: Cancel_Request_Ack
+      equals: true
+      timeout_ms: 1000
+    actions:
+      - type: set_signal
+        signal: Cancel_Request
+        value: false
+      - type: assert
+        assert:
+          signal: Return_Infeed_Active
+          equals: true
+      - type: assert
+        assert:
+          signal: StorageIn_Active
+          equals: false
+  - name: "Chờ hoàn tất trả hàng về cổng nhập (Return_Infeed_Done = 1)"
+    wait_for:
+      signal: Return_Infeed_Done
+      equals: true
+      timeout_ms: 15000
+    actions:
+      - type: assert
+        assert:
+          signal: Infeed_ProductPresent
+          equals: true
+      - type: assert
+        assert:
+          signal: Crane_ProductPresent
+          equals: false

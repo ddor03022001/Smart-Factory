@@ -1,0 +1,63 @@
+id: "11_warning_pause_and_resume"
+name: "11 - Cảnh báo Warning tạm dừng di chuyển & tự chạy tiếp"
+description: "Đang nhập kho tới dãy 4 -> bật Warning_W2 bit 0 (Warn_17) -> xác nhận Gantry đứng yên giữ nguyên StorageIn_Active=1 -> tắt Warning -> chạy tiếp xong"
+reset_before_run: true
+time_scale: 6.0
+initial_state:
+  mode: "auto"
+  signals:
+    Infeed_RackPresent: true
+    Infeed_ProductPresent: true
+steps:
+  - name: "Gửi lệnh nhập kho tới [4, 2, 3]"
+    delay_ms: 150
+    actions:
+      - type: set_signal
+        signal: StorageIn_Row
+        value: 4
+      - type: set_signal
+        signal: StorageIn_Rack
+        value: 2
+      - type: set_signal
+        signal: StorageIn_Level
+        value: 3
+      - type: set_signal
+        signal: StorageIn_Request
+        value: true
+  - name: "Đợi đang chở hàng đi qua Y >= 3000 thì bật Warning_W2 bit 0 (Warn_17)"
+    wait_for:
+      signal: Position_Gantry
+      gte: 3000
+      timeout_ms: 50000
+    actions:
+      - type: set_signal
+        signal: StorageIn_Request
+        value: false
+      - type: set_warning_bit
+        word: Warning_W2
+        bit: 0
+        on: true
+  - name: "Giữ Warning trong 3s và kiểm tra StorageIn_Active vẫn = 1"
+    delay_ms: 3000
+    actions:
+      - type: assert
+        assert:
+          signal: Warning
+          equals: true
+      - type: assert
+        assert:
+          signal: StorageIn_Active
+          equals: true
+      - type: assert
+        assert:
+          signal: Position_Gantry
+          lt: 9500
+      - type: set_warning_bit
+        word: Warning_W2
+        bit: 0
+        on: false
+  - name: "Chờ Crane tự động chạy tiếp và hoàn thành StorageIn_Done = 1"
+    wait_for:
+      signal: StorageIn_Done
+      equals: true
+      timeout_ms: 35000

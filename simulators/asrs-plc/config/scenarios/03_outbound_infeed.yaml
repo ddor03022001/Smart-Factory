@@ -1,0 +1,52 @@
+id: "03_outbound_infeed"
+name: "03 - Xuất kho ra cổng nhập (Area = 1)"
+description: "Xuất hàng từ ô [2,2,3] ra cổng nhập (StorageOut_Area = 1) khi cổng nhập có kệ trống"
+reset_before_run: true
+time_scale: 6.0
+initial_state:
+  mode: "auto"
+  signals:
+    Infeed_RackPresent: true
+    Infeed_ProductPresent: false
+steps:
+  - name: "Gửi lệnh xuất kho [2, 2, 3] -> Infeed (Area=1)"
+    delay_ms: 150
+    actions:
+      - type: set_signal
+        signal: StorageOut_Row
+        value: 2
+      - type: set_signal
+        signal: StorageOut_Rack
+        value: 2
+      - type: set_signal
+        signal: StorageOut_Level
+        value: 3
+      - type: set_signal
+        signal: StorageOut_Area
+        value: 1
+      - type: set_signal
+        signal: StorageOut_Request
+        value: true
+  - name: "Chờ Ack xuất kho"
+    wait_for:
+      signal: StorageOut_Request_Ack
+      equals: true
+      timeout_ms: 1000
+    actions:
+      - type: set_signal
+        signal: StorageOut_Request
+        value: false
+  - name: "Chờ hoàn tất đặt hàng tại cổng nhập"
+    wait_for:
+      signal: StorageOut_Done
+      equals: true
+      timeout_ms: 70000
+    actions:
+      - type: assert
+        assert:
+          signal: Infeed_ProductPresent
+          equals: true
+      - type: assert
+        assert:
+          signal: StorageOut_Active
+          equals: false

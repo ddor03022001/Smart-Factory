@@ -1,0 +1,63 @@
+id: "08_cancel_outbound_before_pickup"
+name: "08 - Hủy xuất kho trước khi lấy hàng (Về Home)"
+description: "Crane đang chạy tới kệ [5,2,4] -> nhận Cancel_Request trước khi lấy -> chạy về Home"
+reset_before_run: true
+time_scale: 4.0
+initial_state:
+  mode: "auto"
+  signals:
+    Outfeed_RackPresent: true
+    Outfeed_ProductPresent: false
+steps:
+  - name: "Gửi lệnh xuất kho [5,2,4]"
+    delay_ms: 150
+    actions:
+      - type: set_signal
+        signal: StorageOut_Row
+        value: 5
+      - type: set_signal
+        signal: StorageOut_Rack
+        value: 2
+      - type: set_signal
+        signal: StorageOut_Level
+        value: 4
+      - type: set_signal
+        signal: StorageOut_Area
+        value: 0
+      - type: set_signal
+        signal: StorageOut_Request
+        value: true
+  - name: "Đợi chạy được một đoạn rồi gửi Cancel_Request"
+    wait_for:
+      signal: Position_Gantry
+      gte: 2000
+      timeout_ms: 20000
+    actions:
+      - type: set_signal
+        signal: StorageOut_Request
+        value: false
+      - type: set_signal
+        signal: Cancel_Request
+        value: true
+  - name: "Xác nhận Cancel_Request_Ack = 1 và không kích hoạt Return_Storage"
+    wait_for:
+      signal: Cancel_Request_Ack
+      equals: true
+      timeout_ms: 1000
+    actions:
+      - type: set_signal
+        signal: Cancel_Request
+        value: false
+      - type: assert
+        assert:
+          signal: Return_Storage_Active
+          equals: false
+  - name: "Chờ về Home (0, 0)"
+    wait_for:
+      phase: "IDLE"
+      timeout_ms: 30000
+    actions:
+      - type: assert
+        assert:
+          signal: Position_Gantry
+          equals: 0

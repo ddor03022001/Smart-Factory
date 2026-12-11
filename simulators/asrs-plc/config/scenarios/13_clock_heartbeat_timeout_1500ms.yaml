@@ -1,0 +1,35 @@
+id: "13_clock_heartbeat_timeout_1500ms"
+name: "13 - Mất phản hồi xung Clock 1Hz > 1.5s"
+description: "Bật watchdog strict, đóng băng phản hồi Clock Send PLC quá 1.5s để kiểm tra phát hiện mất kết nối"
+reset_before_run: true
+time_scale: 1.0
+initial_state:
+  mode: "auto"
+  clock_watchdog_mode: "strict"
+steps:
+  - name: "Chờ quá 1.6s không đổi Clock Send PLC -> CommLost = true & Warning = 1"
+    delay_ms: 1700
+    actions:
+      - type: assert
+        assert:
+          comm_lost: true
+      - type: assert
+        assert:
+          signal: Warning
+          equals: true
+  - name: "Đổi giá trị Clock Send PLC -> khôi phục kết nối & tắt cảnh báo"
+    actions:
+      - type: set_signal
+        signal: Clock Send PLC
+        value: true
+    delay_ms: 150
+  - name: "Xác nhận CommLost = false & Warning = false"
+    delay_ms: 150
+    actions:
+      - type: assert
+        assert:
+          comm_lost: false
+      - type: assert
+        assert:
+          signal: Warning
+          equals: false

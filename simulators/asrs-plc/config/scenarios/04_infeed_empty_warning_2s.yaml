@@ -1,0 +1,49 @@
+id: "04_infeed_empty_warning_2s"
+name: "04 - Lỗi cổng nhập không có hàng (Cảnh báo 2s)"
+description: "Gửi lệnh nhập khi Infeed_ProductPresent = 0 -> PLC không nhận lệnh, bật Warning tự tắt sau 2s"
+reset_before_run: true
+time_scale: 1.5
+initial_state:
+  mode: "auto"
+  signals:
+    Infeed_RackPresent: true
+    Infeed_ProductPresent: false
+steps:
+  - name: "Gửi StorageIn_Request khi cổng nhập trống"
+    delay_ms: 150
+    actions:
+      - type: set_signal
+        signal: StorageIn_Row
+        value: 1
+      - type: set_signal
+        signal: StorageIn_Rack
+        value: 1
+      - type: set_signal
+        signal: StorageIn_Level
+        value: 1
+      - type: set_signal
+        signal: StorageIn_Request
+        value: true
+  - name: "Xác nhận bị từ chối và bật Warning"
+    delay_ms: 200
+    actions:
+      - type: assert
+        assert:
+          signal: StorageIn_Request_Ack
+          equals: false
+      - type: assert
+        assert:
+          signal: StorageIn_Active
+          equals: false
+      - type: assert
+        assert:
+          signal: Warning
+          equals: true
+      - type: set_signal
+        signal: StorageIn_Request
+        value: false
+  - name: "Chờ cảnh báo tự tắt sau 2s"
+    wait_for:
+      signal: Warning
+      equals: false
+      timeout_ms: 3500

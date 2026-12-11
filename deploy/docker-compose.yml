@@ -1,0 +1,136 @@
+# Edge infrastructure for local development.
+#   infra only : docker compose -f deploy/docker-compose.yml up -d
+#   + services : docker compose -f deploy/docker-compose.yml --profile apps up -d --build
+# Persistent data lives under ${DATA_ROOT} (set it to a folder on E:\ on the company PC).
+name: smartfactory
+
+x-healthy: &restart
+  restart: unless-stopped
+
+services:
+  emqx:
+    <<: *restart
+    image: emqx/emqx:5.8.6
+    ports: ["1883:1883", "8083:8083", "18083:18083"]
+    environment:
+      EMQX_NODE__NAME: emqx@127.0.0.1
+    volumes:
+      - ${DATA_ROOT:-../.data}/emqx:/opt/emqx/data
+    healthcheck:
+      test: ["CMD", "emqx", "ctl", "status"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  nats:
+    <<: *restart
+    image: nats:2.10-alpine
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    ports: ["4222:4222", "8222:8222"]
+    volumes:
+      - ${DATA_ROOT:-../.data}/nats:/data
+
+  postgres:
+    <<: *restart
+    image: timescale/timescaledb:2.17.2-pg16
+    ports: ["5432:5432"]
+    environment:
+      POSTGRES_USER: sfp
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}
+      POSTGRES_DB: sfp
+    volumes:
+      - ${DATA_ROOT:-../.data}/postgres:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sfp -d sfp"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    <<: *restart
+    image: redis:7.2-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
+    ports: ["6379:6379"]
+    volumes:
+      - ${DATA_ROOT:-../.data}/redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  minio:
+    <<: *restart
+    # Official minio/minio was removed from Docker Hub and quay.io requires auth;
+    # Chainguard publishes a free, anonymous drop-in image (runs as UID 65532).
+    image: cgr.dev/chainguard/minio:latest
+    command: ["server", "/data", "--console-address", ":9001"]
+    ports: ["9000:9000", "9001:9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-sfpadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in deploy/.env}
+    volumes:
+      - ${DATA_ROOT:-../.data}/minio:/data
+
+  # ---- application services (profile "apps") ----
+  core-api:
+    <<: *restart
+    profiles: [apps]
+    build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: core-api } }
+    depends_on: { emqx: { condition: service_healthy } }
+    environment: &app-env
+      MQTT_URL: tcp://emqx:1883
+      SITE_ID: ${SITE_ID:-SITE01}
+      ZONE_ID: ${ZONE_ID:-ZONE_A}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    ports: ["8080:8080"]
+
+  safety-supervisor:
+    <<: *restart
+    profiles: [apps]
+    build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: safety-supervisor } }
+    depends_on: { emqx: { condition: service_healthy } }
+    environment: *app-env
+
+  shuttle-sim-1:
+    <<: *restart
+    profiles: [apps]
+    build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: adapter-virtual-shuttle } }
+    depends_on: { emqx: { condition: service_healthy } }
+    environment:
+      <<: *app-env
+      DEVICE_ID: SHUTTLE_001
+
+  shuttle-sim-2:
+    <<: *restart
+    profiles: [apps]
+    build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: adapter-virtual-shuttle } }
+    depends_on: { emqx: { condition: service_healthy } }
+    environment:
+      <<: *app-env
+      DEVICE_ID: SHUTTLE_002
+
+  plc-sim-gantry:
+    <<: *restart
+    profiles: [apps]
+    build: { context: ../simulators/asrs-plc, dockerfile: Dockerfile }
+    ports: ["1102:1102", "8090:8090"]
+
+  adapter-asrs-gantry:
+    <<: *restart
+    profiles: [apps]
+    build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: adapter-asrs-gantry } }
+    depends_on:
+      emqx: { condition: service_healthy }
+      plc-sim-gantry: { condition: service_started }
+    environment:
+      <<: *app-env
+      DEVICE_ID: GANTRY_001
+      DEVICE_CLASS: asrs
+      PLC_HOST: plc-sim-gantry
+      PLC_PORT: "1102"
+      PLC_RACK: "0"
+      PLC_SLOT: "1"
+      PLC_DB_NUMBER: "999"
+      PLC_POLL_INTERVAL_MS: "50"

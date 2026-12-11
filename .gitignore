@@ -1,0 +1,8 @@
+.cache/
+.data/
+bin/
+.env
+*.test
+*.out
+coverage.*
+node_modules/

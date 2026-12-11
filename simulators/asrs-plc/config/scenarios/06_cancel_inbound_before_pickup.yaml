@@ -1,0 +1,70 @@
+id: "06_cancel_inbound_before_pickup"
+name: "06 - Hủy nhập kho trước khi lấy hàng (Về Home)"
+description: "Crane đứng ở Y=8000 chạy về cổng nhập để lấy hàng -> nhận Cancel_Request trước khi bốc -> chạy về Home"
+reset_before_run: true
+time_scale: 5.0
+initial_state:
+  mode: "auto"
+  position_y: 8000
+  position_z: 2000
+  signals:
+    Infeed_RackPresent: true
+    Infeed_ProductPresent: true
+steps:
+  - name: "Gửi lệnh nhập kho [3,1,2]"
+    delay_ms: 150
+    actions:
+      - type: set_signal
+        signal: StorageIn_Row
+        value: 3
+      - type: set_signal
+        signal: StorageIn_Rack
+        value: 1
+      - type: set_signal
+        signal: StorageIn_Level
+        value: 2
+      - type: set_signal
+        signal: StorageIn_Request
+        value: true
+  - name: "Đợi Ack nhập rồi gửi Cancel_Request khi đang chạy về cổng nhập"
+    wait_for:
+      signal: StorageIn_Request_Ack
+      equals: true
+      timeout_ms: 1000
+    actions:
+      - type: set_signal
+        signal: StorageIn_Request
+        value: false
+      - type: set_signal
+        signal: Cancel_Request
+        value: true
+  - name: "Chờ Cancel_Request_Ack = 1 và kiểm tra không bật Return_Infeed"
+    wait_for:
+      signal: Cancel_Request_Ack
+      equals: true
+      timeout_ms: 1000
+    actions:
+      - type: set_signal
+        signal: Cancel_Request
+        value: false
+      - type: assert
+        assert:
+          signal: Return_Infeed_Active
+          equals: false
+      - type: assert
+        assert:
+          signal: StorageIn_Active
+          equals: false
+  - name: "Chờ Gantry về tới Home (0, 0)"
+    wait_for:
+      phase: "IDLE"
+      timeout_ms: 35000
+    actions:
+      - type: assert
+        assert:
+          signal: Position_Gantry
+          equals: 0
+      - type: assert
+        assert:
+          signal: Position_Lifter
+          equals: 0

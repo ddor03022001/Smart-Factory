@@ -1,0 +1,115 @@
+id: "10_cancel_rejected_in_return_and_unload"
+name: "10 - Từ chối lệnh mới và lệnh hủy khi đang Return_Infeed_Active"
+description: "Kiểm chứng khi Return_Infeed_Active=1 PLC từ chối cả StorageOut_Request lẫn Cancel_Request cho tới khi hoàn thành"
+reset_before_run: true
+time_scale: 8.0
+initial_state:
+  mode: "auto"
+  signals:
+    Infeed_RackPresent: true
+    Infeed_ProductPresent: true
+    Outfeed_RackPresent: true
+    Outfeed_ProductPresent: false
+steps:
+  - name: "Bắt đầu nhập kho tới dãy xa [5, 2, 4]"
+    delay_ms: 150
+    actions:
+      - type: set_signal
+        signal: StorageIn_Row
+        value: 5
+      - type: set_signal
+        signal: StorageIn_Rack
+        value: 2
+      - type: set_signal
+        signal: StorageIn_Level
+        value: 4
+      - type: set_signal
+        signal: StorageIn_Request
+        value: true
+  - name: "Chờ Crane chạy ngang tới Y >= 6000 rồi gửi Cancel_Request"
+    wait_for:
+      signal: Position_Gantry
+      gte: 6000
+      timeout_ms: 55000
+    actions:
+      - type: set_signal
+        signal: StorageIn_Request
+        value: false
+      - type: set_signal
+        signal: Cancel_Request
+        value: true
+  - name: "Chờ Cancel_Request_Ack == 1 -> vào Return_Infeed_Active = 1 và thử gửi lệnh Xuất kho"
+    wait_for:
+      signal: Cancel_Request_Ack
+      equals: true
+      timeout_ms: 1000
+    actions:
+      - type: set_signal
+        signal: Cancel_Request
+        value: false
+      - type: assert
+        assert:
+          signal: Return_Infeed_Active
+          equals: true
+      - type: set_signal
+        signal: StorageOut_Row
+        value: 1
+      - type: set_signal
+        signal: StorageOut_Rack
+        value: 1
+      - type: set_signal
+        signal: StorageOut_Level
+        value: 1
+      - type: set_signal
+        signal: StorageOut_Request
+        value: true
+  - name: "Xác nhận StorageOut_Request bị từ chối khi đang Return"
+    delay_ms: 200
+    actions:
+      - type: assert
+        assert:
+          signal: StorageOut_Request_Ack
+          equals: false
+      - type: assert
+        assert:
+          signal: StorageOut_Active
+          equals: false
+      - type: set_signal
+        signal: StorageOut_Request
+        value: false
+  - name: "Đợi Cancel_Request_Ack hết xung 3s trong khi vẫn đang Return -> thử gửi Cancel lại"
+    wait_for:
+      signal: Cancel_Request_Ack
+      equals: false
+      timeout_ms: 5000
+    actions:
+      - type: assert
+        assert:
+          signal: Return_Infeed_Active
+          equals: true
+      - type: set_signal
+        signal: Cancel_Request
+        value: true
+  - name: "Xác nhận Cancel_Request bị từ chối trong lúc đang Return"
+    delay_ms: 200
+    actions:
+      - type: assert
+        assert:
+          signal: Cancel_Request_Ack
+          equals: false
+      - type: set_signal
+        signal: Cancel_Request
+        value: false
+  - name: "Chờ hoàn tất Return_Infeed về IDLE"
+    wait_for:
+      phase: "IDLE"
+      timeout_ms: 60000
+    actions:
+      - type: assert
+        assert:
+          signal: Return_Infeed_Active
+          equals: false
+      - type: assert
+        assert:
+          signal: Infeed_ProductPresent
+          equals: true

@@ -1,0 +1,70 @@
+{
+  "note": "Bảng giải mã bit lỗi/cảnh báo Nhóm V (DB999.DBW286..DBW298) theo tài liệu phòng điện.",
+  "errors": {
+    "Error_W1": {
+      "0": { "code": "Error_01", "label": "Lỗi EMG Stop tủ MCP-01" },
+      "1": { "code": "Error_02", "label": "Lỗi EMG Stop khu vực kho" },
+      "2": { "code": "Error_03", "label": "Lỗi pha nguồn điện tủ MCP-01" },
+      "3": { "code": "Error_04", "label": "Lỗi contactor -QA1 tủ MCP-01" },
+      "4": { "code": "Error_05", "label": "Lỗi module PLC -KEC1 tủ MCP-01" },
+      "5": { "code": "Error_06", "label": "Lỗi mất truyền thông với tủ MCP-02" }
+    },
+    "Error_W2": {
+      "0": { "code": "Error_17", "label": "Lỗi EMG Stop tủ MCP-02" },
+      "1": { "code": "Error_18", "label": "Lỗi pha nguồn điện tủ MCP-02" },
+      "2": { "code": "Error_19", "label": "Lỗi contactor -QA0 tủ MCP-02" },
+      "3": { "code": "Error_20", "label": "Lỗi contactor -QA1 tủ MCP-02" },
+      "4": { "code": "Error_21", "label": "Lỗi contactor -QA2.1 tủ MCP-02" },
+      "5": { "code": "Error_22", "label": "Lỗi contactor -QA2.2 tủ MCP-02" },
+      "6": { "code": "Error_23", "label": "Lỗi thiết bị biến tần -TA1 tủ MCP-02" },
+      "7": { "code": "Error_24", "label": "Lỗi thiết bị biến tần -TA2 tủ MCP-02" },
+      "8": { "code": "Error_25", "label": "Lỗi thiết bị biến tần -TA3 tủ MCP-02" },
+      "9": { "code": "Error_26", "label": "Lỗi module PLC -KEC1 tủ MCP-02" },
+      "10": { "code": "Error_27", "label": "Lỗi module PLC -KEC2 tủ MCP-02" },
+      "11": { "code": "Error_28", "label": "Lỗi module PLC -KEC3 tủ MCP-02" },
+      "12": { "code": "Error_29", "label": "Lỗi vận hành biến tần -TA1 tủ MCP-02" },
+      "13": { "code": "Error_30", "label": "Lỗi vận hành biến tần -TA2 tủ MCP-02" },
+      "14": { "code": "Error_31", "label": "Lỗi vận hành biến tần -TA3 tủ MCP-02" }
+    },
+    "Error_W3": {
+      "0": { "code": "Error_33", "label": "Lỗi không đóng cửa tủ điện MCP-02" },
+      "1": { "code": "Error_34", "label": "Lỗi giới hạn hành trình Gantry" },
+      "2": { "code": "Error_35", "label": "Lỗi giới hạn hành trình đi lên Lifter" },
+      "3": { "code": "Error_36", "label": "Lỗi giới hạn hành trình đi xuống Lifter" },
+      "4": { "code": "Error_37", "label": "Lỗi giới hạn vị trí Gantry" },
+      "5": { "code": "Error_38", "label": "Lỗi giới hạn vị trí Lifter" },
+      "6": { "code": "Error_39", "label": "Lỗi độ lệch 2 chân Gantry vượt quá giới hạn" },
+      "7": { "code": "Error_40", "label": "Lỗi không có kệ ở khu vực nhập kho" },
+      "8": { "code": "Error_41", "label": "Lỗi không có sản phẩm ở khu vực nhập kho" },
+      "9": { "code": "Error_42", "label": "Lỗi đang có sản phẩm ở khu vực nhập kho" },
+      "10": { "code": "Error_43", "label": "Lỗi không có kệ ở khu vực xuất kho" },
+      "11": { "code": "Error_44", "label": "Lỗi đang có sản phẩm ở khu vực xuất kho" },
+      "12": { "code": "Error_45", "label": "Lỗi đang có sản phẩm trên kệ trong kho (Quy trình nhập kho)" }
+    },
+    "Error_W4": {}
+  },
+  "warnings": {
+    "Warning_W1": {
+      "0": { "code": "Warn_01", "label": "Cảnh báo mất truyền thông module giám sát điện năng" }
+    },
+    "Warning_W2": {
+      "0": { "code": "Warn_17", "label": "Cảnh báo phát hiện có cầu trục trong khu vực kho" },
+      "1": { "code": "Warn_18", "label": "Cảnh báo mất an toàn ở khu vực nhập kho" },
+      "2": { "code": "Warn_19", "label": "Cảnh báo mất an toàn ở khu vực xuất kho" }
+    },
+    "Warning_W3": {
+      "0": { "code": "Warn_33", "label": "Cảnh báo dữ liệu yêu cầu nhập kho không hợp lệ" },
+      "1": { "code": "Warn_34", "label": "Cảnh báo dữ liệu yêu cầu xuất kho không hợp lệ" },
+      "2": { "code": "Warn_35", "label": "Cảnh báo yêu cầu nhập kho bị từ chối" },
+      "3": { "code": "Warn_36", "label": "Cảnh báo yêu cầu xuất kho bị từ chối" },
+      "4": { "code": "Warn_37", "label": "Cảnh báo yêu cầu hủy nhập/xuất bị từ chối" },
+      "5": { "code": "Warn_38", "label": "Cảnh báo không có kệ ở khu vực nhập kho" },
+      "6": { "code": "Warn_39", "label": "Cảnh báo không có sản phẩm ở khu vực nhập kho" },
+      "7": { "code": "Warn_40", "label": "Cảnh báo có sản phẩm ở khu vực nhập kho" },
+      "8": { "code": "Warn_41", "label": "Cảnh báo không có kệ ở khu vực xuất kho" },
+      "9": { "code": "Warn_42", "label": "Cảnh báo không có sản phẩm ở khu vực xuất kho" },
+      "10": { "code": "Warn_43", "label": "Cảnh báo có sản phẩm ở khu vực xuất kho" },
+      "11": { "code": "Warn_44", "label": "Cảnh báo lấy hàng tại kho không thành công" }
+    }
+  }
+}

@@ -1,0 +1,70 @@
+id: "01_inbound_happy_path"
+name: "01 - Nhập kho thành công (Happy Path)"
+description: "Đặt hàng cổng nhập -> gửi StorageIn_Request -> Ack 3s -> CraneLoading_Done -> đặt vào ô [2,1,3] -> StorageIn_Done 3s"
+reset_before_run: true
+time_scale: 5.0
+initial_state:
+  mode: "auto"
+  position_y: 0
+  position_z: 0
+  signals:
+    Infeed_RackPresent: true
+    Infeed_ProductPresent: true
+steps:
+  - name: "Gửi lệnh nhập kho tới ô [2, 1, 3]"
+    delay_ms: 150
+    actions:
+      - type: set_signal
+        signal: StorageIn_Row
+        value: 2
+      - type: set_signal
+        signal: StorageIn_Rack
+        value: 1
+      - type: set_signal
+        signal: StorageIn_Level
+        value: 3
+      - type: set_signal
+        signal: StorageIn_Request
+        value: true
+  - name: "Chờ PLC xác nhận Ack = 1"
+    wait_for:
+      signal: StorageIn_Request_Ack
+      equals: true
+      timeout_ms: 1000
+    actions:
+      - type: set_signal
+        signal: StorageIn_Request
+        value: false
+      - type: assert
+        assert:
+          signal: StorageIn_Active
+          equals: true
+  - name: "Chờ hoàn tất lấy hàng cổng nhập (Crane_ProductPresent = 1)"
+    wait_for:
+      signal: StorageIn_CraneLoading_Done
+      equals: true
+      timeout_ms: 25000
+    actions:
+      - type: assert
+        assert:
+          signal: Crane_ProductPresent
+          equals: true
+  - name: "Chờ hoàn tất nhập kho (StorageIn_Done = 1)"
+    wait_for:
+      signal: StorageIn_Done
+      equals: true
+      timeout_ms: 45000
+    actions:
+      - type: assert
+        assert:
+          signal: StorageIn_Active
+          equals: false
+      - type: assert
+        assert:
+          signal: Crane_ProductPresent
+          equals: false
+  - name: "Xác nhận StorageIn_Done tự tắt về 0 sau 3s"
+    wait_for:
+      signal: StorageIn_Done
+      equals: false
+      timeout_ms: 5000

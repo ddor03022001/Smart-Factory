@@ -1,0 +1,35 @@
+{
+  "number_row": 6,
+  "number_level": 12,
+  "positon_rack_infeed": 0,
+  "positon_rack_outfeed": 10000,
+  "infeed_level_z": 6000,
+  "outfeed_level_z": 6000,
+  "clearance_z": 0,
+  "home_y": 0,
+  "home_z": 0,
+  "aisle_offset_y": 500,
+  "tolerance_y": 10,
+  "tolerance_z": 5,
+  "positon_rack_storage": [
+    [1000, 1500],
+    [2500, 3000],
+    [4000, 4500],
+    [5500, 6000],
+    [7000, 7500],
+    [8500, 9000]
+  ],
+  "positon_level_storage": [6000, 5500, 5000, 4500, 4000, 3500, 3000, 2500, 2000, 1500, 1000, 500],
+  "initial_ports": {
+    "infeed_rack_present": true,
+    "infeed_product_present": true,
+    "outfeed_rack_present": true,
+    "outfeed_product_present": false
+  },
+  "initial_occupied_cells": [
+    { "row": 1, "rack": 1, "level": 1 },
+    { "row": 2, "rack": 2, "level": 3 },
+    { "row": 3, "rack": 1, "level": 6 },
+    { "row": 5, "rack": 2, "level": 10 }
+  ]
+}

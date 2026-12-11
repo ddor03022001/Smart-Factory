@@ -1,0 +1,68 @@
+id: "09_cancel_outbound_after_pickup_return_storage"
+name: "09 - Hủy xuất kho sau khi đã lấy hàng (Return_Storage)"
+description: "Crane đã lấy hàng từ ô [1,1,1] ra đường -> nhận Cancel_Request -> trả lại ô [1,1,1]"
+reset_before_run: true
+time_scale: 4.0
+initial_state:
+  mode: "auto"
+  signals:
+    Outfeed_RackPresent: true
+    Outfeed_ProductPresent: false
+steps:
+  - name: "Gửi lệnh xuất kho [1,1,1]"
+    delay_ms: 150
+    actions:
+      - type: set_signal
+        signal: StorageOut_Row
+        value: 1
+      - type: set_signal
+        signal: StorageOut_Rack
+        value: 1
+      - type: set_signal
+        signal: StorageOut_Level
+        value: 1
+      - type: set_signal
+        signal: StorageOut_Area
+        value: 0
+      - type: set_signal
+        signal: StorageOut_Request
+        value: true
+  - name: "Đợi lấy hàng từ ô kệ xong (StorageOut_CraneLoading_Done = 1)"
+    wait_for:
+      signal: StorageOut_CraneLoading_Done
+      equals: true
+      timeout_ms: 25000
+    actions:
+      - type: set_signal
+        signal: StorageOut_Request
+        value: false
+      - type: set_signal
+        signal: Cancel_Request
+        value: true
+  - name: "Xác nhận chuyển sang Return_Storage_Active = 1"
+    wait_for:
+      signal: Cancel_Request_Ack
+      equals: true
+      timeout_ms: 1000
+    actions:
+      - type: set_signal
+        signal: Cancel_Request
+        value: false
+      - type: assert
+        assert:
+          signal: Return_Storage_Active
+          equals: true
+      - type: assert
+        assert:
+          signal: StorageOut_Active
+          equals: false
+  - name: "Chờ hoàn tất trả hàng lại vào kho (Return_Storage_Done = 1)"
+    wait_for:
+      signal: Return_Storage_Done
+      equals: true
+      timeout_ms: 25000
+    actions:
+      - type: assert
+        assert:
+          signal: Crane_ProductPresent
+          equals: false

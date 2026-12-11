@@ -1,0 +1,25 @@
+s7:
+  listen_addr: ":102"
+  fallback_addr: ":1102"
+  db_number: 999
+  db_size_bytes: 512
+  enforce_read_only: true
+
+web:
+  listen_addr: ":8080"
+
+plc:
+  scan_interval_ms: 50
+  time_scale: 1.0
+  clock_half_period_ms: 500
+  clock_timeout_ms: 1500
+  clock_watchdog_mode: "monitor" # "monitor" (log + flag comm_lost) hoặc "strict" (kích hoạt bit cảnh báo khi mất echo > 1.5s)
+  ack_pulse_ms: 3000
+  done_pulse_ms: 3000
+  loading_done_pulse_ms: 3000
+  port_warning_pulse_ms: 2000
+  crane_load_time_ms: 1200
+  crane_unload_time_ms: 1200
+  gantry_speed_mm_per_sec: 500.0
+  lifter_speed_mm_per_sec: 400.0
+  strict_inventory_check: false # false: bỏ qua kiểm tra ô đích đã đầy/trống khi test linh hoạt; true: bắt buộc đúng tồn kho ảo

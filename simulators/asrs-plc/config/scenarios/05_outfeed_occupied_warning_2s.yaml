@@ -1,0 +1,52 @@
+id: "05_outfeed_occupied_warning_2s"
+name: "05 - Cổng xuất vướng hàng/chưa có kệ (Cảnh báo 2s)"
+description: "Gửi lệnh xuất khi Outfeed_ProductPresent = 1 -> PLC từ chối lệnh và bật Warning tự mất sau 2s"
+reset_before_run: true
+time_scale: 1.5
+initial_state:
+  mode: "auto"
+  signals:
+    Outfeed_RackPresent: true
+    Outfeed_ProductPresent: true
+steps:
+  - name: "Gửi StorageOut_Request khi cổng xuất đang có hàng"
+    delay_ms: 150
+    actions:
+      - type: set_signal
+        signal: StorageOut_Row
+        value: 1
+      - type: set_signal
+        signal: StorageOut_Rack
+        value: 1
+      - type: set_signal
+        signal: StorageOut_Level
+        value: 1
+      - type: set_signal
+        signal: StorageOut_Area
+        value: 0
+      - type: set_signal
+        signal: StorageOut_Request
+        value: true
+  - name: "Xác nhận từ chối lệnh và bật Warning"
+    delay_ms: 200
+    actions:
+      - type: assert
+        assert:
+          signal: StorageOut_Request_Ack
+          equals: false
+      - type: assert
+        assert:
+          signal: StorageOut_Active
+          equals: false
+      - type: assert
+        assert:
+          signal: Warning
+          equals: true
+      - type: set_signal
+        signal: StorageOut_Request
+        value: false
+  - name: "Chờ cảnh báo tự tắt sau 2s"
+    wait_for:
+      signal: Warning
+      equals: false
+      timeout_ms: 3500

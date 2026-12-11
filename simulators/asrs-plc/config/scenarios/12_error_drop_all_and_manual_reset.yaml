@@ -1,0 +1,76 @@
+id: "12_error_drop_all_and_manual_reset"
+name: "12 - Phát sinh Error tắt toàn bộ duy trì & Reset thủ công"
+description: "Đang thực hiện nhập kho -> bật Error_W1 bit 0 (E-Stop) -> kiểm chứng tắt Auto/Manual/Ready/Active -> Reset thủ công & bật lại Auto"
+reset_before_run: true
+time_scale: 5.0
+initial_state:
+  mode: "auto"
+  signals:
+    Infeed_RackPresent: true
+    Infeed_ProductPresent: true
+steps:
+  - name: "Bắt đầu nhập kho [3, 1, 2]"
+    delay_ms: 150
+    actions:
+      - type: set_signal
+        signal: StorageIn_Row
+        value: 3
+      - type: set_signal
+        signal: StorageIn_Rack
+        value: 1
+      - type: set_signal
+        signal: StorageIn_Level
+        value: 2
+      - type: set_signal
+        signal: StorageIn_Request
+        value: true
+  - name: "Đợi qua Y >= 2000 rồi kích hoạt lỗi Error_W1 bit 0"
+    wait_for:
+      signal: Position_Gantry
+      gte: 2000
+      timeout_ms: 45000
+    actions:
+      - type: set_signal
+        signal: StorageIn_Request
+        value: false
+      - type: set_error_bit
+        word: Error_W1
+        bit: 0
+        on: true
+  - name: "Xác nhận tắt toàn bộ Gantry Ready, Auto, Manual và mất duy trì Active"
+    delay_ms: 200
+    actions:
+      - type: assert
+        assert:
+          signal: Gantry Ready
+          equals: false
+      - type: assert
+        assert:
+          signal: Auto Running
+          equals: false
+      - type: assert
+        assert:
+          signal: Auto mode
+          equals: false
+      - type: assert
+        assert:
+          signal: Manual mode
+          equals: false
+      - type: assert
+        assert:
+          signal: StorageIn_Active
+          equals: false
+  - name: "Nhân viên Reset lỗi thủ công và bật lại Auto mode"
+    delay_ms: 500
+    actions:
+      - type: reset_error
+      - type: assert
+        assert:
+          signal: Gantry Ready
+          equals: true
+      - type: set_mode
+        mode: auto
+      - type: assert
+        assert:
+          signal: Auto Running
+          equals: true

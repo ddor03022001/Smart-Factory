@@ -1,0 +1,782 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>PLC Simulator — AS/RS S7 DB999</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --panel-alt: #162033;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --green: #22c55e;
+      --red: #ef4444;
+      --amber: #f59e0b;
+      --blue: #38bdf8;
+      --purple: #a78bfa;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg); color: var(--text); font-size: 13px;
+    }
+    header {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 12px; padding: 10px 16px; background: #0b1120; border-bottom: 1px solid var(--border);
+      position: sticky; top: 0; z-index: 20;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; }
+    .badge {
+      display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border-radius: 999px;
+      font-size: 11px; font-weight: 600; background: #1e293b; border: 1px solid var(--border);
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+    .dot.on { background: var(--green); box-shadow: 0 0 8px var(--green); }
+    .dot.warn { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
+    .dot.err { background: var(--red); box-shadow: 0 0 8px var(--red); }
+    .controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    button {
+      background: #273549; color: var(--text); border: 1px solid var(--border); border-radius: 6px;
+      padding: 5px 10px; cursor: pointer; font-size: 12px; font-weight: 600;
+    }
+    button:hover { background: #334155; }
+    button.primary { background: #0284c7; border-color: #0ea5e9; }
+    button.primary:hover { background: #0369a1; }
+    button.danger { background: #991b1b; border-color: #dc2626; }
+    button.warn { background: #92400e; border-color: #d97706; }
+    button.active { outline: 2px solid var(--blue); background: #1d4ed8; }
+    select, input[type="number"] {
+      background: #0f172a; color: var(--text); border: 1px solid var(--border);
+      border-radius: 5px; padding: 4px 7px; font-size: 12px;
+    }
+    .grid {
+      display: grid; grid-template-columns: 1.25fr 1fr; gap: 12px; padding: 12px;
+    }
+    @media (max-width: 1150px) { .grid { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+      overflow: hidden; display: flex; flex-direction: column;
+    }
+    .card-hd {
+      padding: 8px 12px; background: var(--panel-alt); border-bottom: 1px solid var(--border);
+      display: flex; justify-content: space-between; align-items: center; font-weight: 700;
+    }
+    .card-bd { padding: 10px 12px; }
+    .wh-stage {
+      background: #090f1d; border: 1px solid var(--border); border-radius: 8px; padding: 12px 22px;
+    }
+    .ports-row { display: flex; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+    .port-box {
+      flex: 1; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: #111b2e;
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    }
+    .crane-track {
+      position: relative; height: 112px; background: #0f172a; border: 1px dashed #475569;
+      border-radius: 6px; margin: 10px 0; overflow: visible;
+    }
+    .clearance-line {
+      position: absolute; left: 0; right: 0; top: 4px; border-top: 1px dashed rgba(245, 158, 11, 0.65);
+      font-size: 10px; color: #fbbf24; padding: 2px 6px 0; pointer-events: none;
+    }
+    .crane-car {
+      position: absolute; min-width: 64px; padding: 2px 6px; height: 32px; border-radius: 6px;
+      background: #0284c7; border: 2px solid #7dd3fc; display: flex; flex-direction: column;
+      align-items: center; justify-content: center; font-size: 10px; font-weight: 700; white-space: nowrap;
+      transform: translateX(-50%); transition: left 60ms linear, top 60ms linear; z-index: 3;
+    }
+    .crane-car.has-load { background: #16a34a; border-color: #86efac; }
+    .crane-car.paused { background: #b45309; border-color: #fcd34d; }
+    .crane-car.faulted { background: #991b1b; border-color: #fca5a5; }
+    .rack-grid { display: grid; gap: 2px; margin-top: 8px; align-items: stretch; }
+    .aisle-col, .port-col {
+      background: rgba(245, 158, 11, 0.06); border: 1px dashed rgba(245, 158, 11, 0.25);
+      border-radius: 5px; padding: 4px 2px; display: flex; flex-direction: column;
+      justify-content: space-between; align-items: center; min-width: 0;
+    }
+    .aisle-col.active-aisle {
+      background: rgba(56, 189, 248, 0.16); border-color: #38bdf8;
+    }
+    .port-col {
+      background: #111b2e; border-style: solid; border-color: var(--border);
+    }
+    .port-slot {
+      width: 100%; height: 22px; border-radius: 4px; border: 1px solid #475569; background: #1e293b;
+      display: flex; align-items: center; justify-content: center; font-size: 9px; font-weight: 700; color: var(--muted);
+    }
+    .port-slot.has-item { background: #b45309; border-color: #fbbf24; color: #fef3c7; }
+    .row-col {
+      background: #111b2e; border: 1px solid var(--border); border-radius: 6px; padding: 4px 3px; min-width: 0;
+    }
+    .row-title { font-size: 10px; color: var(--muted); text-align: center; margin-bottom: 3px; font-weight: 700; }
+    .sides { display: grid; grid-template-columns: 1fr 1fr; gap: 2px; }
+    .side-col { display: flex; flex-direction: column-reverse; gap: 2px; }
+    .cell {
+      height: 17px; border-radius: 3px; border: 1px solid #334155; background: #1e293b;
+      display: flex; align-items: center; justify-content: center; font-size: 9px; cursor: pointer;
+    }
+    .cell.occupied { background: #0f766e; border-color: #2dd4bf; color: #ccfbf1; font-weight: 700; }
+    .cell.target { outline: 2px solid #fbbf24; outline-offset: -1px; }
+    .tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+    .table-wrap { max-height: 430px; overflow: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { padding: 5px 8px; border-bottom: 1px solid #263244; text-align: left; }
+    th { position: sticky; top: 0; background: #162033; z-index: 2; color: var(--muted); }
+    tr.changed { background: rgba(56, 189, 248, 0.14); }
+    code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; color: #7dd3fc; }
+    .pill-bool {
+      display: inline-block; min-width: 34px; text-align: center; padding: 2px 7px; border-radius: 999px;
+      font-weight: 700; font-size: 11px; cursor: pointer;
+    }
+    .pill-bool.true { background: rgba(34, 197, 94, 0.2); color: #4ade80; border: 1px solid #22c55e; }
+    .pill-bool.false { background: rgba(148, 163, 184, 0.12); color: #94a3b8; border: 1px solid #475569; }
+    .cmd-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .fault-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 6px; }
+    .fault-item {
+      display: flex; justify-content: space-between; align-items: center; gap: 6px;
+      padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; background: #111b2e; font-size: 11px;
+    }
+    .scenario-list { display: flex; flex-direction: column; gap: 6px; max-height: 290px; overflow: auto; }
+    .sc-item {
+      border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; background: #111b2e;
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    }
+    .log-box {
+      height: 200px; overflow: auto; background: #090f1d; border: 1px solid var(--border);
+      border-radius: 6px; padding: 6px 8px; font-family: ui-monospace, Consolas, monospace; font-size: 11px;
+    }
+    .log-line { padding: 2px 0; border-bottom: 1px solid #162033; }
+    .log-line.warn { color: #fbbf24; }
+    .log-line.error { color: #f87171; }
+    .log-line.info { color: #cbd5e1; }
+    .muted { color: var(--muted); font-size: 11px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>PLC SIMULATOR (Siemens S7 DB999)</span>
+      <span class="badge"><span id="s7Addr">S7: ...</span></span>
+      <span class="badge"><span class="dot" id="clkDot"></span> Clock 1Hz</span>
+      <span class="badge"><span class="dot" id="readyDot"></span> <span id="phaseBadge">IDLE</span></span>
+      <span class="badge" id="commBadge">Watchdog: OK</span>
+      <span class="badge" id="roDenies">RO Blocked: 0</span>
+    </div>
+    <div class="controls">
+      <button id="btnAuto" onclick="setMode('auto')">Auto</button>
+      <button id="btnManual" onclick="setMode('manual')">Manual</button>
+      <button id="btnOff" onclick="setMode('off')">Off</button>
+      <button class="warn" onclick="resetError()">Reset Lỗi</button>
+      <button class="danger" onclick="resetAll()">Reset Toàn Bộ</button>
+      <button id="btnAutoEcho" onclick="toggleAutoEcho()">Auto Echo: OFF</button>
+      <button id="btnWatchdog" onclick="toggleWatchdog()">Watchdog: monitor</button>
+      <label class="muted">Tốc độ:
+        <select id="timeScaleSel" onchange="setTimeScale(this.value)">
+          <option value="1">1x</option>
+          <option value="2">2x</option>
+          <option value="5">5x</option>
+          <option value="10">10x</option>
+        </select>
+      </label>
+    </div>
+  </header>
+
+  <div class="grid">
+    <!-- Left Column -->
+    <div style="display:flex; flex-direction:column; gap:12px;">
+      <!-- 2D Warehouse & Crane -->
+      <div class="card">
+        <div class="card-hd">
+          <span>Mô Phỏng Kho & Tọa Độ Crane (Y / Z)</span>
+          <span id="posLabel" class="muted">Y=0 mm | Z=0 mm</span>
+        </div>
+        <div class="card-bd">
+          <div class="wh-stage">
+            <div class="ports-row">
+              <div class="port-box">
+                <div>
+                  <strong>Cổng Nhập (Infeed)</strong>
+                  <div class="muted" id="infeedCoord">Y=0 mm</div>
+                </div>
+                <div style="display:flex; gap:6px;">
+                  <button id="btnInRack" onclick="toggleSig('infeed_rack_present')">Kệ: ?</button>
+                  <button id="btnInProd" onclick="toggleSig('infeed_product_present')">Hàng: ?</button>
+                </div>
+              </div>
+              <div class="port-box">
+                <div>
+                  <strong>Cổng Xuất (Outfeed)</strong>
+                  <div class="muted" id="outfeedCoord">Y=15000 mm</div>
+                </div>
+                <div style="display:flex; gap:6px;">
+                  <button id="btnOutRack" onclick="toggleSig('outfeed_rack_present')">Kệ: ?</button>
+                  <button id="btnOutProd" onclick="toggleSig('outfeed_product_present')">Hàng: ?</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="crane-track">
+              <div id="clearanceLine" class="clearance-line" style="top:4px">Vượt ngưỡng: 0 mm (trên cùng)</div>
+              <div id="craneCar" class="crane-car" style="left:2.4%; top:6px">
+                <div id="craneText">CRANE</div>
+                <div id="craneCoords" style="font-size:9px;opacity:.9">0, 0</div>
+              </div>
+            </div>
+
+            <div id="rackGrid" class="rack-grid"></div>
+          </div>
+
+          <!-- Quick Command Sender -->
+          <div style="margin-top:10px; padding-top:10px; border-top:1px solid var(--border);">
+            <div class="cmd-bar">
+              <strong style="margin-right:4px;">Gửi lệnh test nhanh (Nhóm I):</strong>
+              <label>Dãy <input id="cmdRow" type="number" min="1" max="20" value="2" style="width:52px"></label>
+              <label>Kệ
+                <select id="cmdRack">
+                  <option value="1">1 (Trái)</option>
+                  <option value="2">2 (Phải)</option>
+                </select>
+              </label>
+              <label>Tầng <input id="cmdLevel" type="number" min="1" max="20" value="3" style="width:52px"></label>
+              <label>Area
+                <select id="cmdArea">
+                  <option value="0">0 (Outfeed)</option>
+                  <option value="1">1 (Infeed)</option>
+                </select>
+              </label>
+              <button class="primary" onclick="sendQuickIn()">Nhập kho</button>
+              <button class="primary" onclick="sendQuickOut()">Xuất kho</button>
+              <button class="warn" onclick="sendQuickCancel()">Hủy lệnh</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 57 Variables Table -->
+      <div class="card">
+        <div class="card-hd">
+          <span>Bảng 69 Biến & Địa Chỉ DB999</span>
+          <div class="tabs">
+            <button class="tab-btn active" onclick="setTab('ALL', this)">Tất cả</button>
+            <button class="tab-btn" onclick="setTab('I', this)">Nhóm I (PM→PLC)</button>
+            <button class="tab-btn" onclick="setTab('II', this)">Nhóm II (PLC→PM)</button>
+            <button class="tab-btn" onclick="setTab('III', this)">Nhóm III (Vị trí)</button>
+            <button class="tab-btn" onclick="setTab('IV', this)">Nhóm IV (Điện năng)</button>
+            <button class="tab-btn" onclick="setTab('V', this)">Nhóm V (Lỗi)</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Nhóm</th>
+                <th>Địa chỉ DB999</th>
+                <th>Tên biến</th>
+                <th>Kiểu</th>
+                <th>Quyền</th>
+                <th>Giá trị</th>
+              </tr>
+            </thead>
+            <tbody id="sigBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- Right Column -->
+    <div style="display:flex; flex-direction:column; gap:12px;">
+      <!-- Scenario Runner -->
+      <div class="card">
+        <div class="card-hd">
+          <span>Kịch Bản Kiểm Thử (YAML Presets)</span>
+          <div style="display:flex; gap:6px; align-items:center;">
+            <span id="scStatusBadge" class="badge">idle</span>
+            <button class="danger" onclick="stopScenario()">Dừng</button>
+          </div>
+        </div>
+        <div class="card-bd">
+          <div id="scProgress" class="muted" style="margin-bottom:8px;">Chưa chạy kịch bản nào</div>
+          <div id="scenarioList" class="scenario-list"></div>
+        </div>
+      </div>
+
+      <!-- Fault & Warning Bitmask -->
+      <div class="card">
+        <div class="card-hd">
+          <span>Chèn Lỗi & Cảnh Báo (Nhóm V Bitmask)</span>
+          <button onclick="freezeClockToggle()" id="btnFreezeClk">Đóng băng Clock 1Hz</button>
+        </div>
+        <div class="card-bd">
+          <div class="muted" style="margin-bottom:6px;">Cảnh báo (Warning = 1 → Crane tạm dừng di chuyển, giữ nguyên lệnh):</div>
+          <div id="warnList" class="fault-grid" style="margin-bottom:10px;"></div>
+          <div class="muted" style="margin-bottom:6px;">Lỗi nghiêm trọng (Error → ngắt Auto/Manual/Ready, mất duy trì):</div>
+          <div id="errList" class="fault-grid"></div>
+        </div>
+      </div>
+
+      <!-- Event Log -->
+      <div class="card">
+        <div class="card-hd">
+          <span>Nhật Ký Hoạt Động PLC</span>
+          <span id="simTimeLabel" class="muted">SimTime: 0 ms</span>
+        </div>
+        <div class="card-bd">
+          <div id="logBox" class="log-box"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+<script>
+let currentSnap = null;
+let currentTab = 'ALL';
+let prevVals = {};
+let scenariosLoaded = false;
+
+async function post(url, data = {}) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data)
+  });
+  const j = await res.json();
+  if (!res.ok) alert(j.error || 'Lỗi thao tác');
+  return j;
+}
+
+function sigMap(snap) {
+  const m = {};
+  for (const s of snap.signals) m[s.id] = s;
+  return m;
+}
+
+function setMode(mode) { post('/api/mode', { mode }); }
+function resetError() { post('/api/fault/reset'); }
+function resetAll() { post('/api/reset'); }
+function setTimeScale(v) { post('/api/timescale', { time_scale: parseFloat(v) }); }
+function stopScenario() { post('/api/scenarios/stop'); }
+function startScenario(id) { post('/api/scenarios/start', { id }); }
+
+function toggleAutoEcho() {
+  if (!currentSnap) return;
+  post('/api/clock', { auto_echo: !currentSnap.auto_echo_clock });
+}
+
+function toggleWatchdog() {
+  if (!currentSnap) return;
+  const next = currentSnap.status.clock_watchdog_mode === 'strict' ? 'monitor' : 'strict';
+  post('/api/clock', { watchdog_mode: next });
+}
+
+function freezeClockToggle() {
+  if (!currentSnap) return;
+  post('/api/clock', { frozen: !currentSnap.status.clock_frozen });
+}
+
+function toggleSig(id) {
+  if (!currentSnap) return;
+  const s = sigMap(currentSnap)[id];
+  if (s) post('/api/signal', { signal: id, value: !s.value });
+}
+
+async function sendQuickIn() {
+  const r = parseInt(document.getElementById('cmdRow').value, 10);
+  const k = parseInt(document.getElementById('cmdRack').value, 10);
+  const l = parseInt(document.getElementById('cmdLevel').value, 10);
+  await post('/api/signal', { signal: 'storage_in_row', value: r });
+  await post('/api/signal', { signal: 'storage_in_rack', value: k });
+  await post('/api/signal', { signal: 'storage_in_level', value: l });
+  await post('/api/signal', { signal: 'storage_in_request', value: true });
+  setTimeout(() => post('/api/signal', { signal: 'storage_in_request', value: false }), 350);
+}
+
+async function sendQuickOut() {
+  const r = parseInt(document.getElementById('cmdRow').value, 10);
+  const k = parseInt(document.getElementById('cmdRack').value, 10);
+  const l = parseInt(document.getElementById('cmdLevel').value, 10);
+  const a = parseInt(document.getElementById('cmdArea').value, 10);
+  await post('/api/signal', { signal: 'storage_out_row', value: r });
+  await post('/api/signal', { signal: 'storage_out_rack', value: k });
+  await post('/api/signal', { signal: 'storage_out_level', value: l });
+  await post('/api/signal', { signal: 'storage_out_area', value: a });
+  await post('/api/signal', { signal: 'storage_out_request', value: true });
+  setTimeout(() => post('/api/signal', { signal: 'storage_out_request', value: false }), 350);
+}
+
+async function sendQuickCancel() {
+  await post('/api/signal', { signal: 'cancel_request', value: true });
+  setTimeout(() => post('/api/signal', { signal: 'cancel_request', value: false }), 350);
+}
+
+function setTab(tab, btn) {
+  currentTab = tab;
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  if (currentSnap) renderSignals(currentSnap);
+}
+
+function render(snap) {
+  currentSnap = snap;
+  const sm = sigMap(snap);
+
+  document.getElementById('s7Addr').textContent = 'S7 DB999: ' + (snap.s7_bound_addr || 'offline');
+  document.getElementById('roDenies').textContent = 'RO Blocked: ' + (snap.readonly_denies ?? 0);
+  document.getElementById('phaseBadge').textContent = snap.status.phase;
+  document.getElementById('simTimeLabel').textContent = 'SimTime: ' + snap.status.sim_time_ms + ' ms';
+
+  const clkDot = document.getElementById('clkDot');
+  clkDot.className = 'dot ' + (sm.clock_1hz?.value ? 'on' : '');
+
+  const readyDot = document.getElementById('readyDot');
+  if (!sm.gantry_ready?.value) readyDot.className = 'dot err';
+  else if (sm.warning?.value) readyDot.className = 'dot warn';
+  else readyDot.className = 'dot on';
+
+  const comm = document.getElementById('commBadge');
+  comm.textContent = snap.status.comm_lost ? 'Clock Timeout >1.5s!' : 'Clock Echo: OK';
+  comm.style.color = snap.status.comm_lost ? '#f87171' : '#4ade80';
+
+  document.getElementById('btnAuto').className = sm.auto_mode?.value ? 'active' : '';
+  document.getElementById('btnManual').className = sm.manual_mode?.value ? 'active' : '';
+  document.getElementById('btnOff').className = (!sm.auto_mode?.value && !sm.manual_mode?.value) ? 'active' : '';
+  document.getElementById('btnAutoEcho').textContent = 'Auto Echo: ' + (snap.auto_echo_clock ? 'ON' : 'OFF');
+  document.getElementById('btnWatchdog').textContent = 'Watchdog: ' + snap.status.clock_watchdog_mode;
+  document.getElementById('btnFreezeClk').textContent = snap.status.clock_frozen ? 'Mở khóa Clock 1Hz' : 'Đóng băng Clock 1Hz';
+
+  const tsSel = document.getElementById('timeScaleSel');
+  if (document.activeElement !== tsSel) tsSel.value = String(snap.status.time_scale);
+
+  // Warehouse & Crane 2D (Y horizontal aligned with columns + Z top-zero downward)
+  const y = sm.position_gantry?.value ?? 0;
+  const z = sm.position_lifter?.value ?? 0;
+  const clearZ = snap.status.clearance_z ?? 0;
+  const axisLabel = snap.status.motion_axis || 'IDLE';
+  document.getElementById('posLabel').textContent = `Y=${y} mm | Z=${z} mm (Vượt ngưỡng: ${clearZ} mm | ${axisLabel})`;
+
+  const wh = snap.warehouse;
+  const stepY = wh.aisle_offset_y || 500;
+  const minY = wh.positon_rack_infeed ?? 0;
+  const maxY = Math.max(wh.positon_rack_outfeed ?? 10000, minY + stepY);
+  const totalCols = Math.max(3, Math.round((maxY - minY) / stepY) + 1);
+  const pct = Math.max(2, Math.min(98, ((0.5 + (y - minY) / stepY) / totalCols) * 100));
+
+  const levels = wh.positon_level_storage || [6000];
+  const zMax = Math.max(wh.infeed_level_z || 0, wh.outfeed_level_z || 0, ...levels, 1000);
+  const zRatio = Math.max(0, Math.min(1, z / zMax));
+  const zTopPx = Math.round(6 + zRatio * 68);
+
+  const car = document.getElementById('craneCar');
+  car.style.left = pct + '%';
+  car.style.top = zTopPx + 'px';
+  const clLine = document.getElementById('clearanceLine');
+  if (clLine) {
+    clLine.textContent = `Vượt ngưỡng: ${clearZ} mm (trên cùng)`;
+    clLine.style.top = '4px';
+  }
+  car.className = 'crane-car' +
+    (!sm.gantry_ready?.value ? ' faulted' : sm.warning?.value ? ' paused' : sm.crane_product_present?.value ? ' has-load' : '');
+  document.getElementById('craneText').textContent = sm.crane_product_present?.value ? 'CRANE [CÓ HÀNG]' : 'CRANE [TRỐNG]';
+  document.getElementById('craneCoords').textContent = `Y:${y} Z:${z}`;
+
+  document.getElementById('infeedCoord').textContent = `Y=${wh.positon_rack_infeed} mm | Z=${wh.infeed_level_z} mm`;
+  document.getElementById('outfeedCoord').textContent = `Y=${wh.positon_rack_outfeed} mm | Z=${wh.outfeed_level_z} mm`;
+  setBoolBtn('btnInRack', 'Kệ', sm.infeed_rack_present?.value);
+  setBoolBtn('btnInProd', 'Hàng', sm.infeed_product_present?.value);
+  setBoolBtn('btnOutRack', 'Kệ', sm.outfeed_rack_present?.value);
+  setBoolBtn('btnOutProd', 'Hàng', sm.outfeed_product_present?.value);
+
+  renderRackGrid(snap, sm, y);
+  renderSignals(snap);
+  renderFaults(snap, sm);
+  renderScenarioState(snap.scenario);
+  renderLogs(snap.events);
+}
+
+function setBoolBtn(id, label, val) {
+  const b = document.getElementById(id);
+  b.textContent = `${label}: ${val ? 'CÓ' : 'KHÔNG'}`;
+  b.style.borderColor = val ? '#22c55e' : '#475569';
+  b.style.color = val ? '#4ade80' : '#94a3b8';
+}
+
+function renderRackGrid(snap, sm, craneY) {
+  const grid = document.getElementById('rackGrid');
+  const wh = snap.warehouse;
+  const rows = wh.number_row;
+  const lvls = wh.number_level;
+  const off = wh.aisle_offset_y || 500;
+  const tolY = wh.tolerance_y || 10;
+  const gridKey = `${rows}x${lvls}:${off}`;
+
+  const aisleCoords = [];
+  aisleCoords.push(wh.positon_rack_infeed + off);
+  for (let r = 1; r < rows; r++) {
+    aisleCoords.push(wh.positon_rack_storage[r - 1][1] + off);
+  }
+  aisleCoords.push(wh.positon_rack_outfeed - off);
+
+  if (grid.dataset.key !== gridKey) {
+    grid.dataset.key = gridKey;
+    const colsTemplate = ['1fr', '1fr'];
+    for (let r = 1; r <= rows; r++) {
+      colsTemplate.push('2fr', '1fr');
+    }
+    colsTemplate.push('1fr');
+    grid.style.gridTemplateColumns = colsTemplate.join(' ');
+    grid.innerHTML = '';
+
+    // Col 0: Infeed port
+    const inCol = document.createElement('div');
+    inCol.className = 'port-col';
+    inCol.innerHTML = `<div class="row-title">IN<div class="muted" style="font-size:9px">${wh.positon_rack_infeed}</div></div><div id="slotInfeed" class="port-slot">NHẬP</div>`;
+    grid.appendChild(inCol);
+
+    // Aisle 0
+    const a0 = document.createElement('div');
+    a0.id = 'aisle-col-0';
+    a0.className = 'aisle-col';
+    a0.innerHTML = `<div class="row-title">L0<div class="muted" style="font-size:9px">${aisleCoords[0]}</div></div><div class="muted" style="font-size:9px">lối</div>`;
+    grid.appendChild(a0);
+
+    for (let r = 1; r <= rows; r++) {
+      const col = document.createElement('div');
+      col.className = 'row-col';
+      const title = document.createElement('div');
+      title.className = 'row-title';
+      title.textContent = `Dãy ${r}`;
+      col.appendChild(title);
+
+      const sides = document.createElement('div');
+      sides.className = 'sides';
+      for (let k = 1; k <= 2; k++) {
+        const sideCol = document.createElement('div');
+        sideCol.className = 'side-col';
+        for (let l = 1; l <= lvls; l++) {
+          const cell = document.createElement('div');
+          cell.id = `cell-${r}-${k}-${l}`;
+          cell.className = 'cell';
+          cell.textContent = `${k === 1 ? 'T' : 'P'}${l}`;
+          const cellY = wh.positon_rack_storage?.[r - 1]?.[k - 1] ?? '?';
+          const cellZ = wh.positon_level_storage?.[l - 1] ?? '?';
+          cell.title = `Dãy ${r}, ${k === 1 ? 'Trái' : 'Phải'}, Tầng ${l} (Y=${cellY}, Z=${cellZ})`;
+          cell.dataset.occ = '0';
+          cell.addEventListener('click', () => {
+            const cur = cell.dataset.occ === '1';
+            post('/api/cell', { row: r, rack: k, level: l, occupied: !cur });
+          });
+          sideCol.appendChild(cell);
+        }
+        sides.appendChild(sideCol);
+      }
+      col.appendChild(sides);
+      grid.appendChild(col);
+
+      // Aisle r (between row r Right and row r+1 Left, or between last row Right and Outfeed)
+      const aCol = document.createElement('div');
+      aCol.id = `aisle-col-${r}`;
+      aCol.className = 'aisle-col';
+      aCol.innerHTML = `<div class="row-title">L${r}<div class="muted" style="font-size:9px">${aisleCoords[r]}</div></div><div class="muted" style="font-size:9px">lối</div>`;
+      grid.appendChild(aCol);
+    }
+
+    // Last Col: Outfeed port
+    const outCol = document.createElement('div');
+    outCol.className = 'port-col';
+    outCol.innerHTML = `<div class="row-title">OUT<div class="muted" style="font-size:9px">${wh.positon_rack_outfeed}</div></div><div id="slotOutfeed" class="port-slot">XUẤT</div>`;
+    grid.appendChild(outCol);
+  }
+
+  for (let i = 0; i < aisleCoords.length; i++) {
+    const el = document.getElementById(`aisle-col-${i}`);
+    if (el) el.classList.toggle('active-aisle', Math.abs(craneY - aisleCoords[i]) <= tolY);
+  }
+  const slotIn = document.getElementById('slotInfeed');
+  if (slotIn) slotIn.classList.toggle('has-item', !!sm?.infeed_product_present?.value);
+  const slotOut = document.getElementById('slotOutfeed');
+  if (slotOut) slotOut.classList.toggle('has-item', !!sm?.outfeed_product_present?.value);
+
+  const st = snap.status || {};
+  for (const c of snap.cells) {
+    const cell = document.getElementById(`cell-${c.row}-${c.rack}-${c.level}`);
+    if (!cell) continue;
+    const occ = !!c.occupied;
+    cell.dataset.occ = occ ? '1' : '0';
+    cell.classList.toggle('occupied', occ);
+    const isTarget = !!st.active_job && st.job_row === c.row && st.job_rack === c.rack && st.job_level === c.level;
+    cell.classList.toggle('target', isTarget);
+  }
+}
+
+function renderSignals(snap) {
+  const body = document.getElementById('sigBody');
+  if (body.dataset.tab !== currentTab) {
+    body.dataset.tab = currentTab;
+    body.innerHTML = '';
+    for (const s of snap.signals) {
+      if (currentTab !== 'ALL' && s.group !== currentTab) continue;
+      const tr = document.createElement('tr');
+      tr.id = `sig-row-${s.id}`;
+      tr.innerHTML = `
+        <td>${s.group}</td>
+        <td><code>${s.address}</code></td>
+        <td title="${s.description || ''}">${s.name}</td>
+        <td>${s.data_type}</td>
+        <td>${s.access.toUpperCase()}</td>
+        <td id="sig-cell-${s.id}"></td>`;
+      const cell = tr.querySelector(`#sig-cell-${s.id}`);
+      if (s.data_type === 'Bool') {
+        const pill = document.createElement('span');
+        pill.id = `sig-bool-${s.id}`;
+        pill.className = 'pill-bool false';
+        pill.textContent = '0';
+        pill.dataset.val = '0';
+        pill.addEventListener('click', () => {
+          const cur = pill.dataset.val === '1';
+          post('/api/signal', { signal: s.id, value: !cur });
+        });
+        cell.appendChild(pill);
+      } else {
+        const code = document.createElement('code');
+        code.id = `sig-text-${s.id}`;
+        cell.appendChild(code);
+      }
+      body.appendChild(tr);
+    }
+  }
+
+  for (const s of snap.signals) {
+    if (currentTab !== 'ALL' && s.group !== currentTab) continue;
+    const tr = document.getElementById(`sig-row-${s.id}`);
+    if (!tr) continue;
+    const valStr = typeof s.value === 'object' ? JSON.stringify(s.value) : String(s.value);
+    const changed = prevVals[s.id] !== undefined && prevVals[s.id] !== valStr;
+    prevVals[s.id] = valStr;
+    tr.classList.toggle('changed', changed);
+
+    if (s.data_type === 'Bool') {
+      const pill = document.getElementById(`sig-bool-${s.id}`);
+      if (pill) {
+        const on = !!s.value;
+        pill.dataset.val = on ? '1' : '0';
+        pill.textContent = on ? '1' : '0';
+        pill.className = `pill-bool ${on}`;
+      }
+    } else {
+      const code = document.getElementById(`sig-text-${s.id}`);
+      if (code) {
+        code.textContent = s.data_type === 'Word'
+          ? `0x${Number(s.value).toString(16).toUpperCase().padStart(4, '0')} (${s.value})`
+          : s.data_type === 'Real'
+            ? Number(s.value).toFixed(2)
+            : valStr;
+      }
+    }
+  }
+}
+
+function renderFaults(snap, sm) {
+  const renderSection = (elId, catalog, kind) => {
+    const container = document.getElementById(elId);
+    if (container.dataset.built !== '1') {
+      container.dataset.built = '1';
+      container.innerHTML = '';
+      for (const [wordName, bits] of Object.entries(catalog || {})) {
+        const wordID = wordName.toLowerCase();
+        for (const [bitStr, info] of Object.entries(bits)) {
+          const bit = parseInt(bitStr, 10);
+          const item = document.createElement('div');
+          item.className = 'fault-item';
+          const left = document.createElement('div');
+          left.innerHTML = `<strong>${info.code}</strong> <span class="muted">(${wordName}.${bit})</span><div class="muted">${info.label}</div>`;
+          const btn = document.createElement('button');
+          btn.id = `fault-${kind}-${wordID}-${bit}`;
+          btn.textContent = 'OFF';
+          btn.dataset.on = '0';
+          btn.addEventListener('click', () => {
+            const curOn = btn.dataset.on === '1';
+            post(`/api/fault/${kind}`, { word: wordID, bit: bit, on: !curOn });
+          });
+          item.appendChild(left);
+          item.appendChild(btn);
+          container.appendChild(item);
+        }
+      }
+    }
+
+    for (const [wordName, bits] of Object.entries(catalog || {})) {
+      const wordID = wordName.toLowerCase();
+      const wordVal = sm[wordID]?.value ?? 0;
+      for (const bitStr of Object.keys(bits)) {
+        const bit = parseInt(bitStr, 10);
+        const on = (wordVal & (1 << bit)) !== 0;
+        const btn = document.getElementById(`fault-${kind}-${wordID}-${bit}`);
+        if (!btn) continue;
+        btn.dataset.on = on ? '1' : '0';
+        btn.textContent = on ? 'ON' : 'OFF';
+        btn.className = on ? 'danger' : '';
+      }
+    }
+  };
+  renderSection('warnList', snap.fault_catalog.warnings, 'warning');
+  renderSection('errList', snap.fault_catalog.errors, 'error');
+}
+
+function renderScenarioState(st) {
+  const b = document.getElementById('scStatusBadge');
+  b.textContent = st.result || 'idle';
+  b.style.color = st.result === 'passed' ? '#4ade80' : st.result === 'failed' ? '#f87171' : st.result === 'running' ? '#38bdf8' : '#94a3b8';
+  const prog = document.getElementById('scProgress');
+  if (st.running) {
+    prog.textContent = `Đang chạy: ${st.name} — Bước ${st.step_index}/${st.total_steps}: ${st.step_name}`;
+  } else if (st.scenario_id) {
+    prog.textContent = `Lần gần nhất: ${st.name} → ${st.result.toUpperCase()} (${st.elapsed_sim_ms} ms)` + (st.error ? ` | Lỗi: ${st.error}` : '');
+  }
+}
+
+let lastLogKey = '';
+function renderLogs(events) {
+  const evList = events || [];
+  const lastID = evList.length > 0 ? evList[evList.length - 1].id : 0;
+  const key = `${evList.length}:${lastID}`;
+  if (key === lastLogKey) return;
+  lastLogKey = key;
+
+  const box = document.getElementById('logBox');
+  const nearBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 25;
+  box.innerHTML = evList.map(ev =>
+    `<div class="log-line ${ev.level}">[${ev.timestamp} | ${ev.sim_time_ms}ms] [${ev.category}] ${ev.message}</div>`
+  ).join('');
+  if (nearBottom) box.scrollTop = box.scrollHeight;
+}
+
+async function loadScenarios() {
+  if (scenariosLoaded) return;
+  const res = await fetch('/api/scenarios');
+  if (!res.ok) return;
+  const list = await res.json();
+  scenariosLoaded = true;
+  document.getElementById('scenarioList').innerHTML = list.map(sc => `
+    <div class="sc-item">
+      <div>
+        <strong>${sc.name}</strong>
+        <div class="muted">${sc.description || ''}</div>
+      </div>
+      <button class="primary" onclick="startScenario('${sc.id}')">Chạy</button>
+    </div>
+  `).join('');
+}
+
+function connectWS() {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const ws = new WebSocket(`${proto}//${location.host}/ws`);
+  ws.onmessage = (e) => render(JSON.parse(e.data));
+  ws.onclose = () => setTimeout(connectWS, 1000);
+}
+
+loadScenarios();
+connectWS();
+</script>
+</body>
+</html>
