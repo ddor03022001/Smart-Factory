@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go-core:
+    name: Go Core (vet, race tests, build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache: true
+
+      - name: Enforce package dependency boundaries
+        run: |
+          if grep -rnE '"smartfactory/(internal|simulators)/' pkg/; then
+            echo "ERROR: pkg/ must not import internal/ or simulators/"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Unit & E2E Tests (with race detector)
+        run: go test -race -count=1 ./...
+
+      - name: Compile Integration Tests
+        run: go test -tags integration -run '^$' ./test/integration/...
+
+      - name: Build Binaries
+        run: go build ./cmd/...
+
+  plc-simulator:
+    name: PLC Simulator (S7 DB999)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: simulators/asrs-plc
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache: true
+          cache-dependency-path: simulators/asrs-plc/go.sum
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test (13 PLC scenarios + S7)
+        run: go test -count=1 ./...
+
+      - name: Build
+        run: go build ./cmd/plcsim
+
+  web-ops-console:
+    name: Web Ops Console (TypeScript, Vitest, Vite)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web/ops-console
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/ops-console/package-lock.json
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit Tests
+        run: npm test
+
+      - name: Production Build
+        run: npm run build
+
+  docker-compose:
+    name: Validate Docker Compose
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate Compose Config
+        run: docker compose -f deploy/docker-compose.yml --env-file deploy/.env.example --profile apps config -q

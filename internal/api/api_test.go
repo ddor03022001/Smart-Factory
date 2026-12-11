@@ -61,6 +61,9 @@ func TestHealthzAndDeviceEndpoints(t *testing.T) {
 	if rec := do(f.h, "GET", "/api/v1/devices/NOPE", ""); rec.Code != 404 {
 		t.Fatalf("get unknown = %d", rec.Code)
 	}
+	if rec := do(f.h, "GET", "/api/v1/events", ""); rec.Code != 200 {
+		t.Fatalf("events = %d", rec.Code)
+	}
 }
 
 func TestSendCommand(t *testing.T) {

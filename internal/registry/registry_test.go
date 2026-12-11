@@ -57,3 +57,26 @@ func TestRegistryIgnoresGarbage(t *testing.T) {
 		t.Fatal("garbage created an entry")
 	}
 }
+
+func TestRegistryRecordsAckAndSafetyEvents(t *testing.T) {
+	hub := membus.NewHub()
+	reg := New()
+	if err := reg.Watch(hub.Connect(nil)); err != nil {
+		t.Fatal(err)
+	}
+	pub := hub.Connect(nil)
+	ref := canonical.DeviceRef{Site: "S", Zone: "Z", Class: "asrs", ID: "G1"}
+
+	ackB, _ := json.Marshal(canonical.Ack{CommandID: "c1", DeviceID: "G1", Accepted: true})
+	_ = pub.Publish(ref.Topic(canonical.KindAck), ackB, false)
+	resB, _ := json.Marshal(canonical.SafetyResult{Zone: "Z", Total: 2, Stopped: 2, Complete: true})
+	_ = pub.Publish(canonical.ZoneTopic("S", "Z", canonical.ZoneResult), resB, false)
+
+	evs := reg.Events()
+	if len(evs) != 2 || evs[0].Kind != "safety_result" || evs[1].Kind != "ack" {
+		t.Fatalf("events = %+v", evs)
+	}
+	if evs[0].Safety == nil || evs[0].Safety.Stopped != 2 || evs[1].Ack == nil || !evs[1].Ack.Accepted {
+		t.Fatalf("event payloads = %+v", evs)
+	}
+}

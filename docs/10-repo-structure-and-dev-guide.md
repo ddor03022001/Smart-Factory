@@ -20,6 +20,7 @@ pkg/                         # thư viện dùng chung — THUẦN giao thức &
 simulators/                  # toàn bộ giả lập thiết bị (1 thư mục = 1 thiết bị ảo)
   shuttle/                   # xe Shuttle ảo (Goroutine)
   asrs-plc/                  # tủ PLC Siemens S7 DB999 ảo (go.mod riêng, Web UI :8090, S7 :1102)
+web/ops-console/             # giao diện 2D React + TypeScript + PixiJS (:3000 Docker / :5173 dev)
 test/{testutil,e2e,integration}/
 deploy/                      # docker-compose.yml, Dockerfile, postgres/init, .env.example
 scripts/env.ps1              # đặt cache Go/data sang ổ E:

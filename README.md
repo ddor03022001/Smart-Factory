@@ -10,8 +10,8 @@ Nền tảng Go điều khiển nhiều hãng thiết bị (Shuttle, AMR/AGV, AS
 
 ```mermaid
 flowchart TB
-    subgraph UI["Giao dien (Buoc 2-3, chua co code)"]
-        Ops["Ops Console - React + PixiJS"]
+    subgraph UI["Giao dien (web/ops-console - da co)"]
+        Ops["Ops Console 2D - React + PixiJS (:3000)"]
     end
 
     subgraph Core["Edge Core - Go, chay offline duoc tai xuong"]
@@ -133,6 +133,9 @@ simulators/                      # TOÀN BỘ THIẾT BỊ ẢO — 1 thư mục
   asrs-plc/                      # Tủ PLC Siemens S7 DB999 ảo (go.mod riêng, Web :8090, S7 :1102)
   # Thêm thiết bị ảo: simulators/<tên-thiết-bị>/
 
+web/                             # GIAO DIỆN WEB — tách riêng hoàn toàn khỏi mã Go
+  ops-console/                   # React + TypeScript + PixiJS 2D (:3000 Docker / :5173 dev)
+
 test/                            # Test cấp hệ thống
   testutil/                      # Helper test dùng chung (Eventually, Collector)
   e2e/                           # Test liên service trên membus (không cần Docker)
@@ -214,7 +217,7 @@ Hướng dẫn chi tiết cho dev: [docs/10-repo-structure-and-dev-guide.md](./d
 | Bước | Nội dung | Trạng thái |
 | :-: | :-- | :-- |
 | 1 | `pkg/adaptersdk`, `simulators/shuttle`, `internal/adapters/asrs` (S7 DB999) + `simulators/asrs-plc` | **Xong** (đã test S7 thật + E2E đa hãng) |
-| 2 | Hạ tầng edge, safety supervisor, REST, Ops UI tay | Backend xong; UI chưa |
+| 2 | Hạ tầng edge, safety supervisor, REST (`/devices`, `/events`), Ops Console 2D (PixiJS) | **Xong** |
 | 3 | Spatial Engine (Affine) + Map Studio PixiJS | Thiết kế |
 | 4 | Traffic Engine (SIPP, Unloop, Handover) | Thiết kế |
 | 5 | Temporal + CEL | Thiết kế |

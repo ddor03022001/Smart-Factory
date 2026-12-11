@@ -28,7 +28,12 @@ func New(site string, reg *registry.Registry, b bus.Bus) http.Handler {
 	mux.HandleFunc("GET /api/v1/devices/{id}", s.getDevice)
 	mux.HandleFunc("POST /api/v1/devices/{id}/commands", s.sendCommand)
 	mux.HandleFunc("POST /api/v1/zones/{zone}/estop", s.zoneEStop)
+	mux.HandleFunc("GET /api/v1/events", s.listEvents)
 	return mux
+}
+
+func (s *Server) listEvents(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.reg.Events())
 }
 
 type commandRequest struct {

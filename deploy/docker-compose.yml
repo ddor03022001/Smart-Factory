@@ -134,3 +134,10 @@ services:
       PLC_SLOT: "1"
       PLC_DB_NUMBER: "999"
       PLC_POLL_INTERVAL_MS: "50"
+
+  ops-console:
+    <<: *restart
+    profiles: [apps]
+    build: { context: ../web/ops-console, dockerfile: Dockerfile }
+    depends_on: [core-api]
+    ports: ["3000:80"]
