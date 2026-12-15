@@ -1,0 +1,920 @@
+openapi: 3.0.3
+info:
+  title: Smart Factory Spatial Engine API
+  version: 2.0.0
+  description: |
+    3-tier factory spatial map API:
+    - **Tier 1 (`SiteMap`)**: Common site coordinate frame (mm) with warehouse placements (origin & rotation).
+    - **Tier 2 (`WarehouseMap`)**: Shared warehouse floors, immutable `locations[]`, multi-floor `elevators[]`, and floor `zones[]` in Warehouse Frame (mm). `warehouseId` is globally unique.
+    - **Tier 3 (`DeviceLayer`)**: Toggleable `DIRECT` (graph + `locationId -> nodeId`) and `VENDOR_MANAGED` (no graph, `locationId -> vendorStationId / plcAddr`) layers with per-floor 6-DOF Affine frames.
+
+    **Publish safety notice:** Automatic drain is not yet enforced; only publish a map when the target warehouse is stopped (no active jobs).
+servers:
+  - url: http://localhost:8081
+    description: Local spatial-engine (Docker Compose / dev)
+tags:
+  - name: Health
+  - name: Tier 1 - Site Maps
+  - name: Tier 2 & 3 - Warehouse Maps
+  - name: Calibration & Transform
+  - name: Legacy v1 (Deprecated)
+    description: Temporary v1 routes kept until web/ops-console migrates in Step 4.
+
+paths:
+  /healthz:
+    get:
+      tags: [Health]
+      summary: Liveness probe
+      responses:
+        '200':
+          description: Service is alive
+          content:
+            text/plain:
+              schema: { type: string }
+              example: ok
+
+  /api/v1/sites/{site}/maps:
+    get:
+      tags: [Tier 1 - Site Maps]
+      summary: List SiteMap versions for a site
+      parameters:
+        - $ref: '#/components/parameters/SiteParam'
+      responses:
+        '200':
+          description: SiteMap version summaries (newest first)
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/SiteMapSummary' }
+              example:
+                - id: smap_1a2b3c4d5e6f7081
+                  siteId: SITE01
+                  name: Nha May SITE01
+                  version: 1
+                  status: PUBLISHED
+                  warehouseCount: 1
+                  updatedAt: '2026-12-15T02:00:00Z'
+                  publishedAt: '2026-12-15T02:00:00Z'
+    post:
+      tags: [Tier 1 - Site Maps]
+      summary: Create a new DRAFT SiteMap
+      parameters:
+        - $ref: '#/components/parameters/SiteParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SiteMapInput' }
+            example:
+              name: Nha May SITE01
+              warehouses:
+                - warehouseId: WH_MAIN_01
+                  name: Kho Da Hang AS/RS & Shuttle
+                  originWorld: { x: 0, y: 0, z: 0 }
+                  rotDeg: 0
+                - warehouseId: WH_AMR_02
+                  name: Kho AMR Dong
+                  originWorld: { x: 20000, y: 0, z: 0 }
+                  rotDeg: 90
+      responses:
+        '201':
+          description: Created DRAFT SiteMap
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SiteMap' }
+              example:
+                id: smap_1a2b3c4d5e6f7081
+                siteId: SITE01
+                name: Nha May SITE01
+                version: 1
+                status: DRAFT
+                warehouses:
+                  - warehouseId: WH_MAIN_01
+                    name: Kho Da Hang AS/RS & Shuttle
+                    originWorld: { x: 0, y: 0, z: 0 }
+                    rotDeg: 0
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /api/v1/sites/{site}/maps/active:
+    get:
+      tags: [Tier 1 - Site Maps]
+      summary: Get the active PUBLISHED SiteMap
+      parameters:
+        - $ref: '#/components/parameters/SiteParam'
+      responses:
+        '200':
+          description: Active PUBLISHED SiteMap
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SiteMap' }
+              example:
+                id: smap_1a2b3c4d5e6f7081
+                siteId: SITE01
+                name: Nha May SITE01
+                version: 1
+                status: PUBLISHED
+                warehouses:
+                  - warehouseId: WH_MAIN_01
+                    name: Kho Da Hang AS/RS & Shuttle
+                    originWorld: { x: 0, y: 0, z: 0 }
+                    rotDeg: 0
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/sites/{site}/maps/{id}:
+    get:
+      tags: [Tier 1 - Site Maps]
+      summary: Get one SiteMap version by ID
+      parameters:
+        - $ref: '#/components/parameters/SiteParam'
+        - $ref: '#/components/parameters/IDParam'
+      responses:
+        '200':
+          description: SiteMap version
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SiteMap' }
+              example:
+                id: smap_1a2b3c4d5e6f7081
+                siteId: SITE01
+                name: Nha May SITE01
+                version: 1
+                status: DRAFT
+                warehouses: []
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [Tier 1 - Site Maps]
+      summary: Update a DRAFT SiteMap
+      parameters:
+        - $ref: '#/components/parameters/SiteParam'
+        - $ref: '#/components/parameters/IDParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SiteMapInput' }
+            example:
+              name: Nha May SITE01 (updated)
+              warehouses:
+                - warehouseId: WH_MAIN_01
+                  name: Kho Chinh
+                  originWorld: { x: 1000, y: 500, z: 0 }
+                  rotDeg: 0
+      responses:
+        '200':
+          description: Updated DRAFT SiteMap
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SiteMap' }
+              example:
+                id: smap_1a2b3c4d5e6f7081
+                siteId: SITE01
+                name: Nha May SITE01 (updated)
+                version: 1
+                status: DRAFT
+                warehouses:
+                  - warehouseId: WH_MAIN_01
+                    name: Kho Chinh
+                    originWorld: { x: 1000, y: 500, z: 0 }
+                    rotDeg: 0
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /api/v1/sites/{site}/maps/{id}/publish:
+    post:
+      tags: [Tier 1 - Site Maps]
+      summary: Validate and publish a SiteMap
+      description: Only publish when affected warehouses are stopped (drain check is not yet enforced).
+      parameters:
+        - $ref: '#/components/parameters/SiteParam'
+        - $ref: '#/components/parameters/IDParam'
+      responses:
+        '200':
+          description: Published SiteMap and safety notice
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  map: { $ref: '#/components/schemas/SiteMap' }
+                  notice: { type: string }
+              example:
+                map:
+                  id: smap_1a2b3c4d5e6f7081
+                  siteId: SITE01
+                  name: Nha May SITE01
+                  version: 1
+                  status: PUBLISHED
+                  warehouses: []
+                notice: Only publish when the warehouse is stopped (no active jobs). Automatic drain check is not yet enforced.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /api/v1/warehouses/{warehouse}/maps:
+    get:
+      tags: [Tier 2 & 3 - Warehouse Maps]
+      summary: List WarehouseMap versions (no site required)
+      parameters:
+        - $ref: '#/components/parameters/WarehouseParam'
+      responses:
+        '200':
+          description: WarehouseMap version summaries (newest first)
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/WarehouseMapSummary' }
+              example:
+                - id: wmap_9f8e7d6c5b4a3210
+                  warehouseId: WH_MAIN_01
+                  name: Kho Da Hang AS/RS & Shuttle
+                  version: 1
+                  status: PUBLISHED
+                  locationCount: 45
+                  layerCount: 2
+                  zoneCount: 1
+                  updatedAt: '2026-12-15T02:00:00Z'
+    post:
+      tags: [Tier 2 & 3 - Warehouse Maps]
+      summary: Create a new DRAFT WarehouseMap
+      parameters:
+        - $ref: '#/components/parameters/WarehouseParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WarehouseMap' }
+            example:
+              name: Kho ASRS 01
+              floors:
+                - id: F1
+                  name: Tang 1
+                  floor: 1
+                  zMm: 0
+                  widthMm: 16000
+                  heightMm: 12000
+              locations:
+                - id: PORT-OUT-01
+                  floorId: F1
+                  kind: HANDOVER
+                  xMm: 1500
+                  yMm: 0
+                  zMm: 0
+                  approachDegs: [0, 180]
+                  sizeMm: { lengthMm: 1200, widthMm: 1000, heightMm: 1400 }
+                  maxPayloadKg: 1500
+                  enabled: true
+              elevators: []
+              zones: []
+              layers:
+                - id: layer-asrs-s7
+                  deviceClass: asrs
+                  controlMode: VENDOR_MANAGED
+                  enabled: true
+                  frames:
+                    - floorId: F1
+                      calibrationMode: MANUAL_RIGID
+                      matrix: { a: 1, b: 0, tx: 1500, c: 0, d: 1, ty: 0 }
+                  bindings:
+                    - locationId: PORT-OUT-01
+                      plcAddr: { area: 0 }
+      responses:
+        '201':
+          description: Created DRAFT WarehouseMap
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WarehouseMap' }
+              example:
+                id: wmap_9f8e7d6c5b4a3210
+                warehouseId: WH_MAIN_01
+                name: Kho ASRS 01
+                version: 1
+                status: DRAFT
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /api/v1/warehouses/{warehouse}/map/active:
+    get:
+      tags: [Tier 2 & 3 - Warehouse Maps]
+      summary: Get the active PUBLISHED WarehouseMap
+      parameters:
+        - $ref: '#/components/parameters/WarehouseParam'
+      responses:
+        '200':
+          description: Active PUBLISHED WarehouseMap (Tier 2 + Tier 3 layers)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WarehouseMap' }
+              example:
+                id: wmap_9f8e7d6c5b4a3210
+                warehouseId: WH_MAIN_01
+                name: Kho Da Hang AS/RS & Shuttle
+                version: 1
+                status: PUBLISHED
+                floors:
+                  - { id: F1, name: Tang 1, floor: 1, zMm: 0, widthMm: 15500, heightMm: 11000 }
+                locations:
+                  - { id: PORT-HANDOVER-01, floorId: F1, kind: HANDOVER, xMm: 4500, yMm: 0, zMm: 0, approachDegs: [0, 180], sizeMm: { lengthMm: 1200, widthMm: 1000, heightMm: 1400 }, maxPayloadKg: 1500, enabled: true }
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/warehouses/{warehouse}/maps/{id}:
+    get:
+      tags: [Tier 2 & 3 - Warehouse Maps]
+      summary: Get one WarehouseMap version by ID
+      parameters:
+        - $ref: '#/components/parameters/WarehouseParam'
+        - $ref: '#/components/parameters/IDParam'
+      responses:
+        '200':
+          description: WarehouseMap version
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WarehouseMap' }
+              example:
+                id: wmap_9f8e7d6c5b4a3210
+                warehouseId: WH_MAIN_01
+                name: Kho Da Hang AS/RS & Shuttle
+                version: 1
+                status: DRAFT
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [Tier 2 & 3 - Warehouse Maps]
+      summary: Update a DRAFT WarehouseMap (PUBLISHED maps return 409)
+      parameters:
+        - $ref: '#/components/parameters/WarehouseParam'
+        - $ref: '#/components/parameters/IDParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WarehouseMap' }
+            example:
+              name: Kho Da Hang (edited)
+              floors:
+                - { id: F1, name: Tang 1, floor: 1, zMm: 0, widthMm: 16000, heightMm: 12000 }
+              locations: []
+              elevators: []
+              zones: []
+              layers: []
+      responses:
+        '200':
+          description: Updated DRAFT WarehouseMap
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WarehouseMap' }
+              example:
+                id: wmap_9f8e7d6c5b4a3210
+                warehouseId: WH_MAIN_01
+                name: Kho Da Hang (edited)
+                version: 1
+                status: DRAFT
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /api/v1/warehouses/{warehouse}/maps/{id}/publish:
+    post:
+      tags: [Tier 2 & 3 - Warehouse Maps]
+      summary: Validate and publish a WarehouseMap
+      description: Only publish when the warehouse is stopped (no active jobs). Drain check is not yet enforced.
+      parameters:
+        - $ref: '#/components/parameters/WarehouseParam'
+        - $ref: '#/components/parameters/IDParam'
+      responses:
+        '200':
+          description: Published WarehouseMap and safety notice
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  map: { $ref: '#/components/schemas/WarehouseMap' }
+                  notice: { type: string }
+              example:
+                map:
+                  id: wmap_9f8e7d6c5b4a3210
+                  warehouseId: WH_MAIN_01
+                  name: Kho Da Hang AS/RS & Shuttle
+                  version: 1
+                  status: PUBLISHED
+                notice: Only publish when the warehouse is stopped (no active jobs). Automatic drain check is not yet enforced.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /api/v1/warehouses/{warehouse}/maps/generate:
+    post:
+      tags: [Tier 2 & 3 - Warehouse Maps]
+      summary: Generate a 3-tier demo WarehouseMap (AS/RS VENDOR_MANAGED + Shuttle DIRECT + Elevator)
+      parameters:
+        - $ref: '#/components/parameters/WarehouseParam'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                asrsBays: { type: integer }
+                shuttleCols: { type: integer }
+                shuttleRows: { type: integer }
+                floors: { type: integer }
+                pitchMm: { type: number }
+                publish: { type: boolean }
+            example:
+              name: Kho Demo 3 Tang
+              asrsBays: 6
+              shuttleCols: 6
+              shuttleRows: 5
+              floors: 2
+              pitchMm: 1500
+              publish: true
+      responses:
+        '201':
+          description: Generated WarehouseMap
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WarehouseMap' }
+              example:
+                id: wmap_9f8e7d6c5b4a3210
+                warehouseId: WH_MAIN_01
+                name: Kho Demo 3 Tang
+                version: 1
+                status: PUBLISHED
+
+  /api/v1/warehouses/{warehouse}/locations:
+    get:
+      tags: [Tier 2 & 3 - Warehouse Maps]
+      summary: Read shared Tier-2 locations of a warehouse (no site required)
+      parameters:
+        - $ref: '#/components/parameters/WarehouseParam'
+        - name: floorId
+          in: query
+          schema: { type: string }
+          description: Optional filter by floor ID (e.g. F1)
+        - name: onlyEnabled
+          in: query
+          schema: { type: boolean }
+          description: When true, excludes disabled locations
+      responses:
+        '200':
+          description: Warehouse locations catalog from active PUBLISHED WarehouseMap
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  warehouseId: { type: string }
+                  version: { type: integer }
+                  publishedAt: { type: string, format: date-time }
+                  floors:
+                    type: array
+                    items: { $ref: '#/components/schemas/Floor' }
+                  locations:
+                    type: array
+                    items: { $ref: '#/components/schemas/Location' }
+              example:
+                warehouseId: WH_MAIN_01
+                version: 1
+                publishedAt: '2026-12-15T02:00:00Z'
+                floors:
+                  - { id: F1, name: Tang 1, floor: 1, zMm: 0, widthMm: 15500, heightMm: 11000 }
+                locations:
+                  - id: PORT-HANDOVER-01
+                    floorId: F1
+                    kind: HANDOVER
+                    xMm: 4500
+                    yMm: 0
+                    zMm: 0
+                    approachDegs: [0, 180]
+                    sizeMm: { lengthMm: 1200, widthMm: 1000, heightMm: 1400 }
+                    maxPayloadKg: 1500
+                    enabled: true
+                  - id: ASRS-R01-K1-L01
+                    floorId: F1
+                    kind: RACK_SLOT
+                    xMm: 600
+                    yMm: 1500
+                    zMm: 0
+                    approachDegs: [0]
+                    sizeMm: { lengthMm: 1200, widthMm: 1000, heightMm: 1400 }
+                    maxPayloadKg: 1500
+                    enabled: true
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/warehouses/{warehouse}/locate:
+    post:
+      tags: [Calibration & Transform]
+      summary: Transform device-local coordinates into Warehouse Frame (and Site World Frame)
+      parameters:
+        - $ref: '#/components/parameters/WarehouseParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [floorId, local]
+              properties:
+                siteId: { type: string }
+                layerId: { type: string }
+                deviceClass: { type: string }
+                deviceId: { type: string }
+                floorId: { type: string }
+                local: { $ref: '#/components/schemas/Point3D' }
+            example:
+              deviceClass: asrs
+              deviceId: GANTRY_001
+              floorId: F1
+              local: { x: 0, y: 1500, z: 500 }
+      responses:
+        '200':
+          description: Transformed coordinates and containing floor zones
+          content:
+            application/json:
+              schema: { type: object }
+              example:
+                warehouseId: WH_MAIN_01
+                floorId: F1
+                warehouse: { x: 1500, y: 1500, z: 500 }
+                siteId: SITE01
+                siteWorld: { x: 1500, y: 1500, z: 500 }
+                zones: []
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/spatial/calibrate:
+    post:
+      tags: [Calibration & Transform]
+      summary: Fit a 6-DOF 2D Affine matrix by Least Squares (requires >= 4 control points)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [controlPoints]
+              properties:
+                controlPoints:
+                  type: array
+                  minItems: 4
+                  items: { $ref: '#/components/schemas/ControlPoint' }
+                maxAllowedErrorMm: { type: number, default: 50 }
+            example:
+              maxAllowedErrorMm: 50
+              controlPoints:
+                - { local: { x: 0, y: 0 }, world: { x: 1500, y: 0 } }
+                - { local: { x: 0, y: 3000 }, world: { x: 1500, y: 3000 } }
+                - { local: { x: 2000, y: 0 }, world: { x: 3500, y: 0 } }
+                - { local: { x: 2000, y: 3000 }, world: { x: 3500, y: 3000 } }
+      responses:
+        '200':
+          description: Fitted lossless 6-parameter matrix and measured residuals
+          content:
+            application/json:
+              schema: { type: object }
+              example:
+                matrix: { a: 1, b: 0, tx: 1500, c: 0, d: 1, ty: 0 }
+                rmsErrorMm: 0
+                maxErrorMm: 0
+                maxAllowedErrorMm: 50
+                withinThreshold: true
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  # ---- Temporary Deprecated Legacy v1 Routes (kept until web/ops-console migrates in Step 4) ----
+  /api/v1/maps:
+    get:
+      tags: [Legacy v1 (Deprecated)]
+      deprecated: true
+      summary: '[Deprecated v1] List legacy maps'
+      responses:
+        '200':
+          description: Legacy map summaries
+          content:
+            application/json:
+              example: [{ id: map_1, site: SITE01, version: 1, status: PUBLISHED }]
+    post:
+      tags: [Legacy v1 (Deprecated)]
+      deprecated: true
+      summary: '[Deprecated v1] Create legacy draft map'
+      requestBody:
+        content:
+          application/json:
+            example: { site: SITE01, name: Legacy Map, subMaps: [{ id: F1, name: Tang 1, floor: 1 }] }
+      responses:
+        '201':
+          description: Created legacy draft
+          content:
+            application/json:
+              example: { id: map_1, site: SITE01, version: 1, status: DRAFT }
+
+  /api/v1/maps/active:
+    get:
+      tags: [Legacy v1 (Deprecated)]
+      deprecated: true
+      summary: '[Deprecated v1] Get active legacy map'
+      responses:
+        '200':
+          description: Active legacy map
+          content:
+            application/json:
+              example: { id: map_1, site: SITE01, version: 1, status: PUBLISHED }
+
+  /api/v1/maps/generate:
+    post:
+      tags: [Legacy v1 (Deprecated)]
+      deprecated: true
+      summary: '[Deprecated v1] Generate legacy demo map'
+      requestBody:
+        content:
+          application/json:
+            example: { publish: true }
+      responses:
+        '201':
+          description: Generated legacy map
+          content:
+            application/json:
+              example: { id: map_1, site: SITE01, version: 1, status: PUBLISHED }
+
+  /api/v1/maps/import:
+    post:
+      tags: [Legacy v1 (Deprecated)]
+      deprecated: true
+      summary: '[Deprecated v1] Import legacy/Megvii JSON map'
+      requestBody:
+        content:
+          application/json:
+            example: { name: Imported, subMaps: [{ id: F1, name: F1, floor: 1 }] }
+      responses:
+        '201':
+          description: Imported legacy draft
+          content:
+            application/json:
+              example: { id: map_2, site: SITE01, version: 2, status: DRAFT }
+
+  /api/v1/maps/active/transform:
+    post:
+      tags: [Legacy v1 (Deprecated)]
+      deprecated: true
+      summary: '[Deprecated v1] Transform local/world on active legacy map'
+      requestBody:
+        content:
+          application/json:
+            example: { deviceClass: asrs, local: { x: 0, y: 1500, z: 0 } }
+      responses:
+        '200':
+          description: Transformed coordinate
+          content:
+            application/json:
+              example: { world: { x: -3000, y: 1500, z: 0 }, frameMatched: true }
+
+  /api/v1/maps/active/locate:
+    post:
+      tags: [Legacy v1 (Deprecated)]
+      deprecated: true
+      summary: '[Deprecated v1] Locate point and SafeAreas on active legacy map'
+      requestBody:
+        content:
+          application/json:
+            example: { subMapId: F1, deviceClass: asrs, local: { x: 0, y: 0, z: 0 } }
+      responses:
+        '200':
+          description: World position, SafeAreas, and nearest node
+          content:
+            application/json:
+              example: { subMapId: F1, world: { x: -3000, y: 0, z: 0 }, safeAreas: [] }
+
+  /api/v1/maps/{id}:
+    get:
+      tags: [Legacy v1 (Deprecated)]
+      deprecated: true
+      summary: '[Deprecated v1] Get legacy map by ID'
+      parameters:
+        - $ref: '#/components/parameters/IDParam'
+      responses:
+        '200':
+          description: Legacy map
+          content:
+            application/json:
+              example: { id: map_1, site: SITE01, version: 1, status: DRAFT }
+    put:
+      tags: [Legacy v1 (Deprecated)]
+      deprecated: true
+      summary: '[Deprecated v1] Update legacy draft map'
+      parameters:
+        - $ref: '#/components/parameters/IDParam'
+      requestBody:
+        content:
+          application/json:
+            example: { name: Updated, subMaps: [{ id: F1, name: F1, floor: 1 }] }
+      responses:
+        '200':
+          description: Updated legacy draft
+          content:
+            application/json:
+              example: { id: map_1, site: SITE01, version: 1, status: DRAFT }
+
+  /api/v1/maps/{id}/publish:
+    post:
+      tags: [Legacy v1 (Deprecated)]
+      deprecated: true
+      summary: '[Deprecated v1] Publish legacy map'
+      parameters:
+        - $ref: '#/components/parameters/IDParam'
+      responses:
+        '200':
+          description: Published legacy map
+          content:
+            application/json:
+              example: { id: map_1, site: SITE01, version: 1, status: PUBLISHED }
+
+  /api/v1/maps/{id}/rollback:
+    post:
+      tags: [Legacy v1 (Deprecated)]
+      deprecated: true
+      summary: '[Deprecated v1] Rollback legacy map'
+      parameters:
+        - $ref: '#/components/parameters/IDParam'
+      responses:
+        '200':
+          description: Rolled back legacy map
+          content:
+            application/json:
+              example: { id: map_1, site: SITE01, version: 1, status: PUBLISHED }
+
+components:
+  parameters:
+    SiteParam:
+      name: site
+      in: path
+      required: true
+      schema: { type: string }
+      example: SITE01
+    WarehouseParam:
+      name: warehouse
+      in: path
+      required: true
+      schema: { type: string }
+      example: WH_MAIN_01
+    IDParam:
+      name: id
+      in: path
+      required: true
+      schema: { type: string }
+      example: wmap_9f8e7d6c5b4a3210
+
+  responses:
+    BadRequest:
+      description: Invalid payload or map validation error
+      content:
+        application/json:
+          example: { error: 'spatial: invalid map: at least one floor is required' }
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          example: { error: 'spatial: map not found' }
+    Conflict:
+      description: Only DRAFT maps can be edited
+      content:
+        application/json:
+          example: { error: 'spatial: only DRAFT maps can be edited' }
+
+  schemas:
+    Point2D:
+      type: object
+      required: [x, y]
+      properties:
+        x: { type: number }
+        y: { type: number }
+    Point3D:
+      type: object
+      required: [x, y, z]
+      properties:
+        x: { type: number }
+        y: { type: number }
+        z: { type: number }
+    Matrix2D:
+      type: object
+      required: [a, b, tx, c, d, ty]
+      properties:
+        a: { type: number }
+        b: { type: number }
+        tx: { type: number }
+        c: { type: number }
+        d: { type: number }
+        ty: { type: number }
+    ControlPoint:
+      type: object
+      required: [local, world]
+      properties:
+        local: { $ref: '#/components/schemas/Point2D' }
+        world: { $ref: '#/components/schemas/Point2D' }
+    WarehousePlacement:
+      type: object
+      required: [warehouseId, name, originWorld, rotDeg]
+      properties:
+        warehouseId: { type: string }
+        name: { type: string }
+        originWorld: { $ref: '#/components/schemas/Point3D' }
+        rotDeg: { type: number }
+    SiteMapInput:
+      type: object
+      required: [name, warehouses]
+      properties:
+        name: { type: string }
+        warehouses:
+          type: array
+          items: { $ref: '#/components/schemas/WarehousePlacement' }
+    SiteMap:
+      allOf:
+        - $ref: '#/components/schemas/SiteMapInput'
+        - type: object
+          properties:
+            id: { type: string }
+            siteId: { type: string }
+            version: { type: integer }
+            status: { type: string, enum: [DRAFT, PUBLISHED, ARCHIVED] }
+            createdAt: { type: string, format: date-time }
+            updatedAt: { type: string, format: date-time }
+            publishedAt: { type: string, format: date-time }
+    SiteMapSummary:
+      type: object
+      properties:
+        id: { type: string }
+        siteId: { type: string }
+        name: { type: string }
+        version: { type: integer }
+        status: { type: string, enum: [DRAFT, PUBLISHED, ARCHIVED] }
+        warehouseCount: { type: integer }
+        updatedAt: { type: string, format: date-time }
+        publishedAt: { type: string, format: date-time }
+    Floor:
+      type: object
+      required: [id, name, floor, zMm, widthMm, heightMm]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        floor: { type: integer }
+        zMm: { type: number }
+        widthMm: { type: number }
+        heightMm: { type: number }
+        originOffset: { $ref: '#/components/schemas/Point2D' }
+        rotDeg: { type: number }
+    Location:
+      type: object
+      required: [id, floorId, kind, xMm, yMm, zMm, approachDegs, sizeMm, maxPayloadKg, enabled]
+      properties:
+        id: { type: string }
+        floorId: { type: string }
+        kind: { type: string, enum: [RACK_SLOT, HANDOVER, WORKSTATION, CHARGER, DOOR, ELEVATOR_DOOR, BUFFER] }
+        xMm: { type: number }
+        yMm: { type: number }
+        zMm: { type: number }
+        approachDegs:
+          type: array
+          items: { type: number }
+        sizeMm:
+          type: object
+          properties:
+            lengthMm: { type: number }
+            widthMm: { type: number }
+            heightMm: { type: number }
+        maxPayloadKg: { type: number }
+        enabled: { type: boolean }
+    WarehouseMap:
+      type: object
+      properties:
+        id: { type: string }
+        warehouseId: { type: string }
+        name: { type: string }
+        version: { type: integer }
+        status: { type: string, enum: [DRAFT, PUBLISHED, ARCHIVED] }
+        floors:
+          type: array
+          items: { $ref: '#/components/schemas/Floor' }
+        locations:
+          type: array
+          items: { $ref: '#/components/schemas/Location' }
+        elevators: { type: array, items: { type: object } }
+        zones: { type: array, items: { type: object } }
+        layers: { type: array, items: { type: object } }
+    WarehouseMapSummary:
+      type: object
+      properties:
+        id: { type: string }
+        warehouseId: { type: string }
+        name: { type: string }
+        version: { type: integer }
+        status: { type: string, enum: [DRAFT, PUBLISHED, ARCHIVED] }
+        locationCount: { type: integer }
+        layerCount: { type: integer }
+        zoneCount: { type: integer }
+        updatedAt: { type: string, format: date-time }
+        publishedAt: { type: string, format: date-time }

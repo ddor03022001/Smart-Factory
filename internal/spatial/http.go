@@ -7,32 +7,83 @@ import (
 	"net/http"
 )
 
-// Handler exposes the Spatial Engine REST API on /api/v1/maps/*.
+// Route pairs an HTTP method and Go 1.22+ ServeMux path with its handler.
+// Exposed via Routes() so OpenAPI coverage tests verify every registered endpoint.
+type Route struct {
+	Method  string
+	Path    string
+	Handler http.HandlerFunc
+}
+
+// Handler exposes the Spatial Engine REST API (3-tier /sites, /warehouses, /spatial
+// plus temporary deprecated v1 /maps routes kept until web/ops-console migrates in Step 4).
 type Handler struct {
 	defaultSite string
 	store       Store
+	tiers       TierStore
+	corsOrigin  string
 }
 
-// NewHandler constructs the routed HTTP handler.
+// NewHandler constructs the routed HTTP handler using store (if store also implements
+// TierStore, such as *PGStore, it is reused for 3-tier routes; otherwise an in-memory TierStore is wired).
 func NewHandler(defaultSite string, store Store) http.Handler {
-	h := &Handler{defaultSite: defaultSite, store: store}
+	tiers, ok := store.(TierStore)
+	if !ok {
+		tiers = NewMemTierStore()
+	}
+	return NewAPI(defaultSite, store, tiers, "").HTTPHandler()
+}
+
+// NewAPI builds the Spatial Engine API controller with explicit legacy & 3-tier stores.
+func NewAPI(defaultSite string, store Store, tiers TierStore, corsOrigin string) *Handler {
+	return &Handler{defaultSite: defaultSite, store: store, tiers: tiers, corsOrigin: corsOrigin}
+}
+
+// Routes returns the complete authoritative route list for spatial-engine.
+func (h *Handler) Routes() []Route {
+	routes := []Route{
+		{Method: http.MethodGet, Path: "/healthz", Handler: func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+		}},
+	}
+	routes = append(routes, h.tierRoutes()...)
+	// Temporary deprecated v1 routes (kept until web/ops-console migrates in Step 4).
+	routes = append(routes,
+		Route{http.MethodGet, "/api/v1/maps", h.list},
+		Route{http.MethodPost, "/api/v1/maps", h.createDraft},
+		Route{http.MethodGet, "/api/v1/maps/active", h.getActive},
+		Route{http.MethodPost, "/api/v1/maps/generate", h.generate},
+		Route{http.MethodPost, "/api/v1/maps/import", h.importJSON},
+		Route{http.MethodPost, "/api/v1/maps/active/transform", h.transform},
+		Route{http.MethodPost, "/api/v1/maps/active/locate", h.locate},
+		Route{http.MethodGet, "/api/v1/maps/{id}", h.getByID},
+		Route{http.MethodPut, "/api/v1/maps/{id}", h.updateDraft},
+		Route{http.MethodPost, "/api/v1/maps/{id}/publish", h.publish},
+		Route{http.MethodPost, "/api/v1/maps/{id}/rollback", h.rollback},
+	)
+	return routes
+}
+
+// HTTPHandler builds the ServeMux from Routes() with optional dev CORS headers for Swagger UI.
+func (h *Handler) HTTPHandler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok"))
+	for _, rt := range h.Routes() {
+		mux.HandleFunc(rt.Method+" "+rt.Path, rt.Handler)
+	}
+	if h.corsOrigin == "" {
+		return mux
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", h.corsOrigin)
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		mux.ServeHTTP(w, r)
 	})
-	mux.HandleFunc("GET /api/v1/maps", h.list)
-	mux.HandleFunc("POST /api/v1/maps", h.createDraft)
-	mux.HandleFunc("GET /api/v1/maps/active", h.getActive)
-	mux.HandleFunc("POST /api/v1/maps/generate", h.generate)
-	mux.HandleFunc("POST /api/v1/maps/import", h.importJSON)
-	mux.HandleFunc("POST /api/v1/maps/active/transform", h.transform)
-	mux.HandleFunc("POST /api/v1/maps/active/locate", h.locate)
-	mux.HandleFunc("GET /api/v1/maps/{id}", h.getByID)
-	mux.HandleFunc("PUT /api/v1/maps/{id}", h.updateDraft)
-	mux.HandleFunc("POST /api/v1/maps/{id}/publish", h.publish)
-	mux.HandleFunc("POST /api/v1/maps/{id}/rollback", h.rollback)
-	return mux
 }
 
 func (h *Handler) site(r *http.Request) string {
@@ -305,9 +356,10 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 
 func writeStoreErr(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, ErrNotFound):
+	case errors.Is(err, ErrNotFound), errors.Is(err, ErrFrameNotFound):
 		writeErr(w, http.StatusNotFound, err.Error())
-	case errors.Is(err, ErrInvalidMap), errors.Is(err, ErrSingularMatrix):
+	case errors.Is(err, ErrInvalidMap), errors.Is(err, ErrSingularMatrix),
+		errors.Is(err, ErrInsufficientPoints), errors.Is(err, ErrAffineErrorTooHigh):
 		writeErr(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, ErrNotEditable):
 		writeErr(w, http.StatusConflict, err.Error())

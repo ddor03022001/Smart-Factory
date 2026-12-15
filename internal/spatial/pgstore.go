@@ -71,12 +71,12 @@ func OpenPGStore(ctx context.Context, dsn string) (*PGStore, error) {
 	return s, nil
 }
 
-// EnsureSchema creates map_db.maps and its partial unique index if not already present.
+// EnsureSchema creates map_db tables (3-tier site_maps/warehouse_maps plus temporary v1 maps) if missing.
 func (s *PGStore) EnsureSchema(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, schemaDDL); err != nil {
 		return fmt.Errorf("spatial: ensure schema: %w", err)
 	}
-	return nil
+	return s.ensureTierSchema(ctx)
 }
 
 // Close closes the database pool.
