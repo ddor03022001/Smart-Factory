@@ -45,6 +45,21 @@ func TestGenerateDemoValidAndTransforms(t *testing.T) {
 	if err != nil || !almostEq(sitePt.X, 3000) || !almostEq(sitePt.Y, 2500) || !almostEq(sitePt.Z, 500) {
 		t.Fatalf("LocalToSite = %+v err=%v", sitePt, err)
 	}
+	backWH := site.Warehouses[0].SiteToWarehouse(sitePt)
+	if !almostEq(backWH.X, whPt.X) || !almostEq(backWH.Y, whPt.Y) || !almostEq(backWH.Z, whPt.Z) {
+		t.Fatalf("SiteToWarehouse round-trip = %+v want %+v", backWH, whPt)
+	}
+
+	// ZonesAtFloor containment: inside SAFE_HANDOVER_01 on F1, outside on F1, and wrong floor F2.
+	if hits := wh.ZonesAtFloor("F1", Point2D{X: 1500, Y: 0}); len(hits) != 1 || hits[0].ID != "SAFE_HANDOVER_01" || hits[0].Kind != ZoneSafeArea {
+		t.Fatalf("ZonesAtFloor inside = %+v", hits)
+	}
+	if hits := wh.ZonesAtFloor("F1", Point2D{X: 1500, Y: 5000}); len(hits) != 0 {
+		t.Fatalf("ZonesAtFloor outside = %+v, want empty", hits)
+	}
+	if hits := wh.ZonesAtFloor("F2", Point2D{X: 1500, Y: 0}); len(hits) != 0 {
+		t.Fatalf("ZonesAtFloor wrong floor = %+v, want empty", hits)
+	}
 
 	// Toggling a layer off excludes it from class-level FrameFor lookup.
 	wh.Layers[0].Enabled = false
@@ -94,6 +109,39 @@ func TestWarehouseMapValidateRules(t *testing.T) {
 		}},
 		{"location requires approachDegs", func(w *WarehouseMap) {
 			w.Locations[0].ApproachDegs = nil
+		}},
+		{"no floors", func(w *WarehouseMap) {
+			w.Floors = nil
+		}},
+		{"unknown location kind", func(w *WarehouseMap) {
+			w.Locations[0].Kind = "LASER"
+		}},
+		{"duplicate direct graph node", func(w *WarehouseMap) {
+			w.Layers[1].Graph.Nodes = append(w.Layers[1].Graph.Nodes, w.Layers[1].Graph.Nodes[0])
+		}},
+		{"graph node unknown floor", func(w *WarehouseMap) {
+			w.Layers[1].Graph.Nodes[0].FloorID = "NOPE"
+		}},
+		{"dangling direct edge", func(w *WarehouseMap) {
+			w.Layers[1].Graph.Edges = append(w.Layers[1].Graph.Edges, GraphEdge{
+				ID: "E_GHOST", FloorID: "F1", From: "F1_N_0_0", To: "GHOST",
+			})
+		}},
+		{"self-loop direct edge", func(w *WarehouseMap) {
+			w.Layers[1].Graph.Edges = append(w.Layers[1].Graph.Edges, GraphEdge{
+				ID: "E_SELF", FloorID: "F1", From: "F1_N_0_0", To: "F1_N_0_0",
+			})
+		}},
+		{"direct edge crossing floors", func(w *WarehouseMap) {
+			w.Layers[1].Graph.Edges = append(w.Layers[1].Graph.Edges, GraphEdge{
+				ID: "E_CROSS", FloorID: "F1", From: "F1_N_0_0", To: "F2_N_0_0",
+			})
+		}},
+		{"zone polygon fewer than 3 points", func(w *WarehouseMap) {
+			w.Zones[0].Polygon = []Point2D{{0, 0}, {100, 100}}
+		}},
+		{"duplicate layer frame for device and floor", func(w *WarehouseMap) {
+			w.Layers[0].Frames = append(w.Layers[0].Frames, w.Layers[0].Frames[0])
 		}},
 	}
 	if err := base.Validate(); err != nil {

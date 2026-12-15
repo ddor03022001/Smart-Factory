@@ -11,6 +11,13 @@ func TestMemStoreSiteAndWarehouseLifecycle(t *testing.T) {
 	st := NewMemStore()
 	siteDemo, whDemo := GenerateDemo(DemoRequest{SiteID: "S1", WarehouseID: "WH_01"})
 
+	if _, err := st.GetActiveSite(ctx, "S1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("initial active site err = %v, want ErrNotFound", err)
+	}
+	if _, err := st.GetActiveWarehouse(ctx, "WH_01"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("initial active warehouse err = %v, want ErrNotFound", err)
+	}
+
 	// SiteMap lifecycle: Draft v1 -> Update -> Publish v1 -> reject edit -> Publish v2 archives v1.
 	sd1, err := st.CreateSiteDraft(ctx, siteDemo)
 	if err != nil || sd1.Version != 1 || sd1.Status != StatusDraft {
@@ -35,6 +42,13 @@ func TestMemStoreSiteAndWarehouseLifecycle(t *testing.T) {
 	oldSite, _ := st.GetSite(ctx, sp1.ID)
 	if oldSite.Status != StatusArchived {
 		t.Fatalf("old site status = %s, want ARCHIVED", oldSite.Status)
+	}
+	if _, err := st.PublishSite(ctx, sp1.ID); !errors.Is(err, ErrNotEditable) {
+		t.Fatalf("publish archived site err = %v, want ErrNotEditable", err)
+	}
+	siteList, _ := st.ListSites(ctx, "S1")
+	if len(siteList) != 2 || siteList[0].Version != 2 || siteList[1].Version != 1 {
+		t.Fatalf("site list order = %+v", siteList)
 	}
 
 	// WarehouseMap lifecycle (globally-unique warehouseId, no site param).
@@ -65,6 +79,9 @@ func TestMemStoreSiteAndWarehouseLifecycle(t *testing.T) {
 	oldWH, _ := st.GetWarehouse(ctx, wp1.ID)
 	if oldWH.Status != StatusArchived {
 		t.Fatalf("old warehouse status = %s, want ARCHIVED", oldWH.Status)
+	}
+	if _, err := st.PublishWarehouse(ctx, wp1.ID); !errors.Is(err, ErrNotEditable) {
+		t.Fatalf("publish archived warehouse err = %v, want ErrNotEditable", err)
 	}
 	list, _ := st.ListWarehouses(ctx, "WH_01")
 	if len(list) != 2 || list[0].Version != 2 || list[1].Version != 1 {
