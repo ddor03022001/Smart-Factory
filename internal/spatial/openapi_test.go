@@ -21,7 +21,7 @@ func TestAllRoutesDocumentedInOpenAPI(t *testing.T) {
 		t.Fatal("parsed zero operations from spatial-engine.yaml")
 	}
 
-	api := NewAPI("SITE01", NewMemStore(), NewMemTierStore(), "")
+	api := NewAPI("SITE01", NewMemStore(), "")
 	codeOps := map[string]bool{}
 	for _, rt := range api.Routes() {
 		key := rt.Method + " " + rt.Path

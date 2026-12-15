@@ -3,7 +3,6 @@ package spatial
 import (
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 )
 
@@ -15,54 +14,53 @@ type Route struct {
 	Handler http.HandlerFunc
 }
 
-// Handler exposes the Spatial Engine REST API (3-tier /sites, /warehouses, /spatial
-// plus temporary deprecated v1 /maps routes kept until web/ops-console migrates in Step 4).
+// Handler exposes the 3-tier Spatial Engine REST API (/sites, /warehouses, /spatial).
 type Handler struct {
 	defaultSite string
 	store       Store
-	tiers       TierStore
 	corsOrigin  string
 }
 
-// NewHandler constructs the routed HTTP handler using store (if store also implements
-// TierStore, such as *PGStore, it is reused for 3-tier routes; otherwise an in-memory TierStore is wired).
+// NewHandler constructs the routed HTTP handler backed by store.
 func NewHandler(defaultSite string, store Store) http.Handler {
-	tiers, ok := store.(TierStore)
-	if !ok {
-		tiers = NewMemTierStore()
-	}
-	return NewAPI(defaultSite, store, tiers, "").HTTPHandler()
+	return NewAPI(defaultSite, store, "").HTTPHandler()
 }
 
-// NewAPI builds the Spatial Engine API controller with explicit legacy & 3-tier stores.
-func NewAPI(defaultSite string, store Store, tiers TierStore, corsOrigin string) *Handler {
-	return &Handler{defaultSite: defaultSite, store: store, tiers: tiers, corsOrigin: corsOrigin}
+// NewAPI builds the Spatial Engine API controller with optional dev CORS origin.
+func NewAPI(defaultSite string, store Store, corsOrigin string) *Handler {
+	return &Handler{defaultSite: defaultSite, store: store, corsOrigin: corsOrigin}
 }
 
 // Routes returns the complete authoritative route list for spatial-engine.
 func (h *Handler) Routes() []Route {
-	routes := []Route{
-		{Method: http.MethodGet, Path: "/healthz", Handler: func(w http.ResponseWriter, _ *http.Request) {
+	return []Route{
+		{http.MethodGet, "/healthz", func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("ok"))
 		}},
+
+		// Tier 1: Site Master Map (minimal warehouse placements in Site World Frame).
+		{http.MethodGet, "/api/v1/sites/{site}/maps", h.listSiteMaps},
+		{http.MethodPost, "/api/v1/sites/{site}/maps", h.createSiteDraft},
+		{http.MethodGet, "/api/v1/sites/{site}/maps/active", h.getActiveSiteMap},
+		{http.MethodGet, "/api/v1/sites/{site}/maps/{id}", h.getSiteMapByID},
+		{http.MethodPut, "/api/v1/sites/{site}/maps/{id}", h.updateSiteDraft},
+		{http.MethodPost, "/api/v1/sites/{site}/maps/{id}/publish", h.publishSiteMap},
+
+		// Tier 2 + 3: Warehouse Map (globally-unique warehouseId, no site param needed).
+		{http.MethodGet, "/api/v1/warehouses/{warehouse}/maps", h.listWarehouseMaps},
+		{http.MethodPost, "/api/v1/warehouses/{warehouse}/maps", h.createWarehouseDraft},
+		{http.MethodGet, "/api/v1/warehouses/{warehouse}/map/active", h.getActiveWarehouseMap},
+		{http.MethodGet, "/api/v1/warehouses/{warehouse}/maps/{id}", h.getWarehouseMapByID},
+		{http.MethodPut, "/api/v1/warehouses/{warehouse}/maps/{id}", h.updateWarehouseDraft},
+		{http.MethodPost, "/api/v1/warehouses/{warehouse}/maps/{id}/publish", h.publishWarehouseMap},
+		{http.MethodPost, "/api/v1/warehouses/{warehouse}/maps/generate", h.generateWarehouseDemo},
+		{http.MethodGet, "/api/v1/warehouses/{warehouse}/locations", h.listWarehouseLocations},
+		{http.MethodPost, "/api/v1/warehouses/{warehouse}/locate", h.locateInWarehouse},
+
+		// Least-Squares 6-DOF Affine Calibration (>= 4 control points).
+		{http.MethodPost, "/api/v1/spatial/calibrate", h.calibrateAffine},
 	}
-	routes = append(routes, h.tierRoutes()...)
-	// Temporary deprecated v1 routes (kept until web/ops-console migrates in Step 4).
-	routes = append(routes,
-		Route{http.MethodGet, "/api/v1/maps", h.list},
-		Route{http.MethodPost, "/api/v1/maps", h.createDraft},
-		Route{http.MethodGet, "/api/v1/maps/active", h.getActive},
-		Route{http.MethodPost, "/api/v1/maps/generate", h.generate},
-		Route{http.MethodPost, "/api/v1/maps/import", h.importJSON},
-		Route{http.MethodPost, "/api/v1/maps/active/transform", h.transform},
-		Route{http.MethodPost, "/api/v1/maps/active/locate", h.locate},
-		Route{http.MethodGet, "/api/v1/maps/{id}", h.getByID},
-		Route{http.MethodPut, "/api/v1/maps/{id}", h.updateDraft},
-		Route{http.MethodPost, "/api/v1/maps/{id}/publish", h.publish},
-		Route{http.MethodPost, "/api/v1/maps/{id}/rollback", h.rollback},
-	)
-	return routes
 }
 
 // HTTPHandler builds the ServeMux from Routes() with optional dev CORS headers for Swagger UI.
@@ -86,35 +84,25 @@ func (h *Handler) HTTPHandler() http.Handler {
 	})
 }
 
-func (h *Handler) site(r *http.Request) string {
-	if s := r.URL.Query().Get("site"); s != "" {
-		return s
-	}
-	return h.defaultSite
-}
+// ---- Tier 1 handlers ----
 
-func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
-	items, err := h.store.List(r.Context(), h.site(r))
+func (h *Handler) listSiteMaps(w http.ResponseWriter, r *http.Request) {
+	items, err := h.store.ListSites(r.Context(), r.PathValue("site"))
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
-	if items == nil {
-		items = []MapSummary{}
-	}
 	writeJSON(w, http.StatusOK, items)
 }
 
-func (h *Handler) createDraft(w http.ResponseWriter, r *http.Request) {
-	var m FactoryMap
+func (h *Handler) createSiteDraft(w http.ResponseWriter, r *http.Request) {
+	var m SiteMap
 	if err := decodeJSON(r, &m); err != nil {
 		writeErr(w, http.StatusBadRequest, "malformed JSON body")
 		return
 	}
-	if m.Site == "" {
-		m.Site = h.defaultSite
-	}
-	created, err := h.store.CreateDraft(r.Context(), m)
+	m.SiteID = r.PathValue("site")
+	created, err := h.store.CreateSiteDraft(r.Context(), m)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -122,8 +110,8 @@ func (h *Handler) createDraft(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, created)
 }
 
-func (h *Handler) getActive(w http.ResponseWriter, r *http.Request) {
-	m, err := h.store.GetActive(r.Context(), h.site(r))
+func (h *Handler) getActiveSiteMap(w http.ResponseWriter, r *http.Request) {
+	m, err := h.store.GetActiveSite(r.Context(), r.PathValue("site"))
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -131,25 +119,27 @@ func (h *Handler) getActive(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, m)
 }
 
-func (h *Handler) getByID(w http.ResponseWriter, r *http.Request) {
-	m, err := h.store.Get(r.Context(), r.PathValue("id"))
+func (h *Handler) getSiteMapByID(w http.ResponseWriter, r *http.Request) {
+	m, err := h.store.GetSite(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeStoreErr(w, err)
+		return
+	}
+	if m.SiteID != r.PathValue("site") {
+		writeErr(w, http.StatusNotFound, ErrNotFound.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, m)
 }
 
-func (h *Handler) updateDraft(w http.ResponseWriter, r *http.Request) {
-	var m FactoryMap
+func (h *Handler) updateSiteDraft(w http.ResponseWriter, r *http.Request) {
+	var m SiteMap
 	if err := decodeJSON(r, &m); err != nil {
 		writeErr(w, http.StatusBadRequest, "malformed JSON body")
 		return
 	}
-	if m.Site == "" {
-		m.Site = h.defaultSite
-	}
-	updated, err := h.store.UpdateDraft(r.Context(), r.PathValue("id"), m)
+	m.SiteID = r.PathValue("site")
+	updated, err := h.store.UpdateSiteDraft(r.Context(), r.PathValue("id"), m)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -157,8 +147,55 @@ func (h *Handler) updateDraft(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, updated)
 }
 
-func (h *Handler) publish(w http.ResponseWriter, r *http.Request) {
-	m, err := h.store.Publish(r.Context(), r.PathValue("id"))
+func (h *Handler) publishSiteMap(w http.ResponseWriter, r *http.Request) {
+	m, err := h.store.GetSite(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	if m.SiteID != r.PathValue("site") {
+		writeErr(w, http.StatusNotFound, ErrNotFound.Error())
+		return
+	}
+	pub, err := h.store.PublishSite(r.Context(), m.ID)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"map":    pub,
+		"notice": PublishStoppedWarehouseNotice,
+	})
+}
+
+// ---- Tier 2 + 3 handlers (globally-unique warehouseId) ----
+
+func (h *Handler) listWarehouseMaps(w http.ResponseWriter, r *http.Request) {
+	items, err := h.store.ListWarehouses(r.Context(), r.PathValue("warehouse"))
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, items)
+}
+
+func (h *Handler) createWarehouseDraft(w http.ResponseWriter, r *http.Request) {
+	var m WarehouseMap
+	if err := decodeJSON(r, &m); err != nil {
+		writeErr(w, http.StatusBadRequest, "malformed JSON body")
+		return
+	}
+	m.WarehouseID = r.PathValue("warehouse")
+	created, err := h.store.CreateWarehouseDraft(r.Context(), m)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, created)
+}
+
+func (h *Handler) getActiveWarehouseMap(w http.ResponseWriter, r *http.Request) {
+	m, err := h.store.GetActiveWarehouse(r.Context(), r.PathValue("warehouse"))
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -166,39 +203,80 @@ func (h *Handler) publish(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, m)
 }
 
-func (h *Handler) rollback(w http.ResponseWriter, r *http.Request) {
-	m, err := h.store.Rollback(r.Context(), r.PathValue("id"))
+func (h *Handler) getWarehouseMapByID(w http.ResponseWriter, r *http.Request) {
+	m, err := h.store.GetWarehouse(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeStoreErr(w, err)
+		return
+	}
+	if m.WarehouseID != r.PathValue("warehouse") {
+		writeErr(w, http.StatusNotFound, ErrNotFound.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, m)
 }
 
-type generatePayload struct {
-	GenerateRequest
+func (h *Handler) updateWarehouseDraft(w http.ResponseWriter, r *http.Request) {
+	var m WarehouseMap
+	if err := decodeJSON(r, &m); err != nil {
+		writeErr(w, http.StatusBadRequest, "malformed JSON body")
+		return
+	}
+	m.WarehouseID = r.PathValue("warehouse")
+	updated, err := h.store.UpdateWarehouseDraft(r.Context(), r.PathValue("id"), m)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (h *Handler) publishWarehouseMap(w http.ResponseWriter, r *http.Request) {
+	m, err := h.store.GetWarehouse(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	if m.WarehouseID != r.PathValue("warehouse") {
+		writeErr(w, http.StatusNotFound, ErrNotFound.Error())
+		return
+	}
+	pub, err := h.store.PublishWarehouse(r.Context(), m.ID)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"map":    pub,
+		"notice": PublishStoppedWarehouseNotice,
+	})
+}
+
+type generateWarehousePayload struct {
+	DemoRequest
 	Publish bool `json:"publish"`
 }
 
-func (h *Handler) generate(w http.ResponseWriter, r *http.Request) {
-	var req generatePayload
+func (h *Handler) generateWarehouseDemo(w http.ResponseWriter, r *http.Request) {
+	var req generateWarehousePayload
 	if r.ContentLength != 0 {
 		if err := decodeJSON(r, &req); err != nil {
 			writeErr(w, http.StatusBadRequest, "malformed JSON body")
 			return
 		}
 	}
-	if req.Site == "" {
-		req.Site = h.defaultSite
+	req.WarehouseID = r.PathValue("warehouse")
+	if req.SiteID == "" {
+		req.SiteID = h.defaultSite
 	}
-	draft := GenerateWarehouseMap(req.GenerateRequest)
-	saved, err := h.store.CreateDraft(r.Context(), draft)
+	_, draft := GenerateDemo(req.DemoRequest)
+	saved, err := h.store.CreateWarehouseDraft(r.Context(), draft)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
 	if req.Publish {
-		saved, err = h.store.Publish(r.Context(), saved.ID)
+		saved, err = h.store.PublishWarehouse(r.Context(), saved.ID)
 		if err != nil {
 			writeStoreErr(w, err)
 			return
@@ -207,136 +285,104 @@ func (h *Handler) generate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, saved)
 }
 
-func (h *Handler) importJSON(w http.ResponseWriter, r *http.Request) {
-	raw, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, 4<<20))
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "unable to read request body")
-		return
-	}
-	parsed, err := ImportMapJSON(h.site(r), raw)
+func (h *Handler) listWarehouseLocations(w http.ResponseWriter, r *http.Request) {
+	m, err := h.store.GetActiveWarehouse(r.Context(), r.PathValue("warehouse"))
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
-	saved, err := h.store.CreateDraft(r.Context(), parsed)
-	if err != nil {
-		writeStoreErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusCreated, saved)
+	floorID := r.URL.Query().Get("floorId")
+	onlyEnabled := r.URL.Query().Get("onlyEnabled") == "true"
+	writeJSON(w, http.StatusOK, map[string]any{
+		"warehouseId": m.WarehouseID,
+		"version":     m.Version,
+		"publishedAt": m.PublishedAt,
+		"floors":      m.Floors,
+		"locations":   m.LocationsFiltered(floorID, onlyEnabled),
+	})
 }
 
-type transformRequest struct {
-	Site        string   `json:"site,omitempty"`
-	DeviceClass string   `json:"deviceClass"`
-	DeviceID    string   `json:"deviceId,omitempty"`
-	Local       *Point3D `json:"local,omitempty"`
-	World       *Point3D `json:"world,omitempty"`
+type warehouseLocateRequest struct {
+	SiteID      string  `json:"siteId,omitempty"`
+	LayerID     string  `json:"layerId,omitempty"`
+	DeviceClass string  `json:"deviceClass,omitempty"`
+	DeviceID    string  `json:"deviceId,omitempty"`
+	FloorID     string  `json:"floorId"`
+	Local       Point3D `json:"local"`
 }
 
-func (h *Handler) transform(w http.ResponseWriter, r *http.Request) {
-	var req transformRequest
+func (h *Handler) locateInWarehouse(w http.ResponseWriter, r *http.Request) {
+	var req warehouseLocateRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "malformed JSON body")
 		return
 	}
-	if req.Local == nil && req.World == nil {
-		writeErr(w, http.StatusBadRequest, "either local or world point is required")
-		return
-	}
-	site := req.Site
-	if site == "" {
-		site = h.site(r)
-	}
-	m, err := h.store.GetActive(r.Context(), site)
+	wh, err := h.store.GetActiveWarehouse(r.Context(), r.PathValue("warehouse"))
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
-	frame, found := m.FrameFor(req.DeviceClass, req.DeviceID)
-	resp := map[string]any{"frame": frame, "frameMatched": found}
-	if req.Local != nil {
-		world, err := frame.LocalToWorld(*req.Local)
-		if err != nil {
-			writeErr(w, http.StatusUnprocessableEntity, err.Error())
-			return
-		}
-		resp["local"] = *req.Local
-		resp["world"] = world
-	} else if req.World != nil {
-		local, err := frame.WorldToLocal(*req.World)
-		if err != nil {
-			writeErr(w, http.StatusUnprocessableEntity, err.Error())
-			return
-		}
-		resp["world"] = *req.World
-		resp["local"] = local
+	if req.FloorID == "" && len(wh.Floors) > 0 {
+		req.FloorID = wh.Floors[0].ID
 	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-type locateRequest struct {
-	Site        string   `json:"site,omitempty"`
-	SubMapID    string   `json:"subMapId"`
-	DeviceClass string   `json:"deviceClass,omitempty"`
-	DeviceID    string   `json:"deviceId,omitempty"`
-	Local       *Point3D `json:"local,omitempty"`
-	World       *Point3D `json:"world,omitempty"`
-	MaxDistMM   float64  `json:"maxDistMm,omitempty"`
-}
-
-func (h *Handler) locate(w http.ResponseWriter, r *http.Request) {
-	var req locateRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, "malformed JSON body")
-		return
-	}
-	if req.Local == nil && req.World == nil {
-		writeErr(w, http.StatusBadRequest, "either local or world point is required")
-		return
-	}
-	site := req.Site
-	if site == "" {
-		site = h.site(r)
-	}
-	m, err := h.store.GetActive(r.Context(), site)
+	whPt, err := wh.LocalToWarehouse(req.LayerID, req.DeviceClass, req.DeviceID, req.FloorID, req.Local)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
-	if req.SubMapID == "" && len(m.SubMaps) > 0 {
-		req.SubMapID = m.SubMaps[0].ID
-	}
-	var world Point3D
-	if req.World != nil {
-		world = *req.World
-	} else {
-		world, err = m.ToWorld(req.DeviceClass, req.DeviceID, *req.Local)
-		if err != nil {
-			writeErr(w, http.StatusUnprocessableEntity, err.Error())
-			return
-		}
-	}
-	pt2 := Point2D{X: world.X, Y: world.Y}
-	zones := m.ZonesAt(req.SubMapID, pt2, "")
-	safeAreas := m.ZonesAt(req.SubMapID, pt2, ZoneSafeArea)
+	zones := wh.ZonesAtFloor(req.FloorID, Point2D{X: whPt.X, Y: whPt.Y})
 	if zones == nil {
-		zones = []Zone{}
-	}
-	if safeAreas == nil {
-		safeAreas = []Zone{}
+		zones = []WarehouseZone{}
 	}
 	resp := map[string]any{
-		"subMapId":  req.SubMapID,
-		"world":     world,
-		"zones":     zones,
-		"safeAreas": safeAreas,
+		"warehouseId": wh.WarehouseID,
+		"floorId":     req.FloorID,
+		"warehouse":   whPt,
+		"zones":       zones,
 	}
-	if node, dist, ok := m.NearestNode(req.SubMapID, pt2, req.MaxDistMM); ok {
-		resp["nearestNode"] = node
-		resp["distanceMm"] = dist
+	siteID := req.SiteID
+	if siteID == "" {
+		siteID = h.defaultSite
+	}
+	if site, err := h.store.GetActiveSite(r.Context(), siteID); err == nil {
+		if pl, ok := site.PlacementFor(wh.WarehouseID); ok {
+			resp["siteId"] = site.SiteID
+			resp["siteWorld"] = pl.WarehouseToSite(whPt)
+		}
+	} else if !errors.Is(err, ErrNotFound) {
+		writeStoreErr(w, err)
+		return
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+type calibrateRequest struct {
+	ControlPoints     []ControlPoint `json:"controlPoints"`
+	MaxAllowedErrorMM float64        `json:"maxAllowedErrorMm,omitempty"`
+}
+
+func (h *Handler) calibrateAffine(w http.ResponseWriter, r *http.Request) {
+	var req calibrateRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "malformed JSON body")
+		return
+	}
+	res, err := FitAffineLS(req.ControlPoints)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	limit := req.MaxAllowedErrorMM
+	if limit <= 0 {
+		limit = DefaultMaxAffineErrorMM
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"matrix":            res.Matrix,
+		"rmsErrorMm":        res.RMSErrorMM,
+		"maxErrorMm":        res.MaxErrorMM,
+		"maxAllowedErrorMm": limit,
+		"withinThreshold":   res.MaxErrorMM <= limit,
+	})
 }
 
 func decodeJSON(r *http.Request, v any) error {

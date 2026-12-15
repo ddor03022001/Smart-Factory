@@ -30,7 +30,7 @@ describe('viewport coordinate transforms', () => {
     expect(zoomed.scale).toBeGreaterThan(cam.scale);
   });
 
-  it('offsets AS/RS aisle separately from shuttle floor', () => {
+  it('offsets AS/RS aisle when no WarehouseMap is loaded yet', () => {
     const pos = deviceWorldPosition({
       ref: { site: 'S', zone: 'Z', class: 'asrs', id: 'GANTRY_001' },
       online: true,

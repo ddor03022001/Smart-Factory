@@ -1,11 +1,11 @@
 import type { Device } from '../types/canonical';
-import type { AffineFrame } from '../types/spatial';
-import { applyAffine, selectFrame } from './affine';
+import type { WarehouseMap } from '../types/spatial';
+import { localToWarehouse } from './affine';
 
 export interface Camera {
-  /** World X (mm) currently mapped to screen center */
+  /** Warehouse X (mm) currently mapped to screen center */
   centerX: number;
-  /** World Y (mm) currently mapped to screen center */
+  /** Warehouse Y (mm) currently mapped to screen center */
   centerY: number;
   /** Pixels per millimeter */
   scale: number;
@@ -19,14 +19,14 @@ export interface Point2D {
 export const MIN_SCALE = 0.012;
 export const MAX_SCALE = 0.25;
 
-/** Temporary visual X offset (mm) separating the AS/RS crane aisle from the shuttle floor prior to Phase 3 Affine Spatial Engine. */
-export const ASRS_VISUAL_OFFSET_X_MM = -3200;
+/** Visual X offset (mm) separating the AS/RS aisle when no WarehouseMap is loaded yet. */
+export const ASRS_VISUAL_OFFSET_X_MM = 1500;
 
 export function defaultCamera(): Camera {
-  return { centerX: 1200, centerY: 3000, scale: 0.055 };
+  return { centerX: 6000, centerY: 3500, scale: 0.055 };
 }
 
-/** Converts factory world coordinates (mm, +Y up) to canvas screen pixels (+Y down). */
+/** Converts warehouse coordinates (mm, +Y up) to canvas screen pixels (+Y down). */
 export function worldToScreen(
   worldX: number,
   worldY: number,
@@ -40,7 +40,7 @@ export function worldToScreen(
   };
 }
 
-/** Converts canvas screen pixels back to factory world coordinates (mm). */
+/** Converts canvas screen pixels back to warehouse coordinates (mm). */
 export function screenToWorld(
   screenX: number,
   screenY: number,
@@ -74,19 +74,20 @@ export function zoomAt(
   };
 }
 
-/** Returns the Factory World coordinates (mm) for a device using map Affine frames when available. */
+/** Returns Warehouse Frame coordinates (mm) for a device using Tier-3 LayerFrames when available. */
 export function deviceWorldPosition(
   device: Device,
-  frames?: AffineFrame[],
+  map?: WarehouseMap | null,
+  floorId = 'F1',
 ): { x: number; y: number; z: number } {
   const local = {
     x: device.telemetry?.xMm ?? 0,
     y: device.telemetry?.yMm ?? 0,
     z: device.telemetry?.zMm ?? 0,
   };
-  const frame = selectFrame(frames, device.ref.class, device.ref.id);
-  if (frame) {
-    return applyAffine(frame, local);
+  const resolved = localToWarehouse(map, device.ref.class, device.ref.id, floorId, local);
+  if (resolved) {
+    return resolved;
   }
   if (device.ref.class === 'asrs') {
     return { x: local.x + ASRS_VISUAL_OFFSET_X_MM, y: local.y, z: local.z };

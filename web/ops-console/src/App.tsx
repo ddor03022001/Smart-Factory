@@ -1,15 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { APIError, fetchDevices, fetchEvents, sendCommand, triggerZoneEStop } from './api/client';
 import {
-  createDraftMap,
-  fetchActiveMap,
-  fetchMapById,
-  generateMap,
-  importMapJSON,
-  listMaps,
-  publishMap,
-  rollbackMap,
-  updateDraftMap,
+  createWarehouseDraft,
+  fetchActiveSiteMap,
+  fetchActiveWarehouseMap,
+  fetchWarehouseMapById,
+  generateWarehouseMap,
+  listWarehouseMaps,
+  publishWarehouseMap,
+  updateWarehouseDraft,
 } from './api/spatial';
 import { FactoryStage, type StudioTool } from './canvas/FactoryStage';
 import type { Point2D } from './canvas/viewport';
@@ -18,7 +17,17 @@ import { DeviceList } from './components/DeviceList';
 import { EventFeed } from './components/EventFeed';
 import { MapStudioPanel } from './components/MapStudioPanel';
 import type { CommandRequest, Device, PlatformEvent } from './types/canonical';
-import type { AffineFrame, FactoryMap, MapNode, MapSummary, NodeKind } from './types/spatial';
+import type {
+  GraphNode,
+  LocationKind,
+  Matrix2D,
+  SiteMap,
+  WarehouseMap,
+  WarehouseMapSummary,
+} from './types/spatial';
+
+const DEFAULT_SITE = 'SITE01';
+const DEFAULT_WAREHOUSE = 'WH_MAIN_01';
 
 export function App() {
   const [devices, setDevices] = useState<Device[]>([]);
@@ -29,14 +38,17 @@ export function App() {
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
-  // Step 3: Spatial Engine & Map Studio state
+  // 3-tier Spatial Engine & Map Studio state
   const [mode, setMode] = useState<'ops' | 'studio'>('ops');
-  const [currentMap, setCurrentMap] = useState<FactoryMap | null>(null);
-  const [mapVersions, setMapVersions] = useState<MapSummary[]>([]);
-  const [activeSubMapId, setActiveSubMapId] = useState<string>('F1');
+  const [siteMap, setSiteMap] = useState<SiteMap | null>(null);
+  const [warehouseId, setWarehouseId] = useState<string>(DEFAULT_WAREHOUSE);
+  const [currentMap, setCurrentMap] = useState<WarehouseMap | null>(null);
+  const [mapVersions, setMapVersions] = useState<WarehouseMapSummary[]>([]);
+  const [activeFloorId, setActiveFloorId] = useState<string>('F1');
+  const [activeDirectLayerId, setActiveDirectLayerId] = useState<string>('');
   const [mapDirty, setMapDirty] = useState(false);
   const [studioTool, setStudioTool] = useState<StudioTool>('select');
-  const [nodeKind, setNodeKind] = useState<NodeKind>('TRAVEL');
+  const [locationKind, setLocationKind] = useState<LocationKind>('RACK_SLOT');
   const [edgeBi, setEdgeBi] = useState(true);
   const [edgeFromId, setEdgeFromId] = useState<string | null>(null);
   const [zoneCornerA, setZoneCornerA] = useState<Point2D | null>(null);
@@ -45,22 +57,33 @@ export function App() {
     setToast({ kind, text });
   }, []);
 
-  const loadMaps = useCallback(async (selectId?: string) => {
+  const loadWarehouseMaps = useCallback(async (whId: string, selectId?: string) => {
     try {
-      const [active, versions] = await Promise.all([fetchActiveMap(), listMaps()]);
+      const [active, versions] = await Promise.all([
+        fetchActiveWarehouseMap(whId),
+        listWarehouseMaps(whId),
+      ]);
       setMapVersions(versions);
       let loaded = active;
       if (selectId) {
-        loaded = await fetchMapById(selectId);
+        loaded = await fetchWarehouseMapById(whId, selectId);
       } else if (!loaded && versions.length > 0) {
-        loaded = await fetchMapById(versions[0].id);
+        loaded = await fetchWarehouseMapById(whId, versions[0].id);
       }
       if (loaded) {
         setCurrentMap(loaded);
         setMapDirty(false);
-        setActiveSubMapId((prev) =>
-          loaded.subMaps.some((s) => s.id === prev) ? prev : loaded.subMaps[0]?.id ?? 'F1',
+        setActiveFloorId((prev) =>
+          loaded.floors.some((f) => f.id === prev) ? prev : loaded.floors[0]?.id ?? 'F1',
         );
+        const firstDirect = loaded.layers.find((l) => l.controlMode === 'DIRECT')?.id ?? '';
+        setActiveDirectLayerId((prev) =>
+          loaded.layers.some((l) => l.id === prev && l.controlMode === 'DIRECT')
+            ? prev
+            : firstDirect,
+        );
+      } else {
+        setCurrentMap(null);
       }
     } catch {
       // Spatial engine may not be started yet; UI stays functional in Ops mode.
@@ -68,8 +91,23 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    void loadMaps();
-  }, [loadMaps]);
+    let alive = true;
+    void (async () => {
+      try {
+        const sm = await fetchActiveSiteMap(DEFAULT_SITE);
+        if (!alive) return;
+        setSiteMap(sm);
+        const initialWH = sm?.warehouses[0]?.warehouseId ?? DEFAULT_WAREHOUSE;
+        setWarehouseId(initialWH);
+        await loadWarehouseMaps(initialWH);
+      } catch {
+        if (alive) await loadWarehouseMaps(DEFAULT_WAREHOUSE);
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [loadWarehouseMaps]);
 
   useEffect(() => {
     let active = true;
@@ -141,13 +179,24 @@ export function App() {
     }
   };
 
-  // --- Map Studio handlers ---
+  // --- Map Studio 3-tier handlers ---
+  const handleSelectWarehouse = (nextWH: string) => {
+    setWarehouseId(nextWH);
+    setStudioTool('select');
+    setEdgeFromId(null);
+    setZoneCornerA(null);
+    void loadWarehouseMaps(nextWH);
+  };
+
   const handleGenerateMap = async () => {
     setBusy(true);
     try {
-      const m = await generateMap({ safetyZoneName: activeZone, publish: true });
-      await loadMaps(m.id);
-      showToast('ok', `Đã sinh & publish bản đồ v${m.version} (${m.nodes.length} node, ${m.edges.length} cạnh)`);
+      const m = await generateWarehouseMap(warehouseId, { siteId: DEFAULT_SITE, publish: true });
+      await loadWarehouseMaps(warehouseId, m.id);
+      showToast(
+        'ok',
+        `Đã sinh & publish bản đồ kho ${m.warehouseId} v${m.version} (${m.locations.length} vị trí, ${m.layers.length} lớp)`,
+      );
     } catch (err) {
       showToast('err', `Lỗi sinh bản đồ: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -159,16 +208,15 @@ export function App() {
     if (!currentMap) return;
     setBusy(true);
     try {
-      const draft = await createDraftMap({
-        site: currentMap.site,
+      const draft = await createWarehouseDraft(warehouseId, {
         name: currentMap.name,
-        subMaps: currentMap.subMaps,
-        nodes: currentMap.nodes,
-        edges: currentMap.edges,
+        floors: currentMap.floors,
+        locations: currentMap.locations,
+        elevators: currentMap.elevators,
         zones: currentMap.zones,
-        frames: currentMap.frames,
+        layers: currentMap.layers,
       });
-      await loadMaps(draft.id);
+      await loadWarehouseMaps(warehouseId, draft.id);
       showToast('ok', `Đã tạo Draft v${draft.version} để chỉnh sửa`);
     } catch (err) {
       showToast('err', `Lỗi tạo draft: ${err instanceof Error ? err.message : String(err)}`);
@@ -181,10 +229,10 @@ export function App() {
     if (!currentMap || currentMap.status !== 'DRAFT') return;
     setBusy(true);
     try {
-      const saved = await updateDraftMap(currentMap.id, currentMap);
+      const saved = await updateWarehouseDraft(warehouseId, currentMap.id, currentMap);
       setCurrentMap(saved);
       setMapDirty(false);
-      await loadMaps(saved.id);
+      await loadWarehouseMaps(warehouseId, saved.id);
       showToast('ok', `Đã lưu Draft v${saved.version} vào PostgreSQL`);
     } catch (err) {
       showToast('err', `Lỗi lưu draft: ${err instanceof Error ? err.message : String(err)}`);
@@ -197,12 +245,12 @@ export function App() {
     setBusy(true);
     try {
       if (currentMap && currentMap.id === id && currentMap.status === 'DRAFT' && mapDirty) {
-        await updateDraftMap(id, currentMap);
+        await updateWarehouseDraft(warehouseId, id, currentMap);
       }
-      const pub = await publishMap(id);
-      await loadMaps(pub.id);
+      const res = await publishWarehouseMap(warehouseId, id);
+      await loadWarehouseMaps(warehouseId, res.map.id);
       setStudioTool('select');
-      showToast('ok', `Đã Publish bản đồ v${pub.version}`);
+      showToast('ok', `Đã Publish v${res.map.version} — Lưu ý: chỉ publish khi kho đã dừng chạy`);
     } catch (err) {
       showToast('err', `Lỗi publish: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -210,43 +258,70 @@ export function App() {
     }
   };
 
-  const handleRollback = async (id: string) => {
-    setBusy(true);
-    try {
-      const pub = await rollbackMap(id);
-      await loadMaps(pub.id);
-      showToast('ok', `Đã Rollback về bản đồ v${pub.version}`);
-    } catch (err) {
-      showToast('err', `Lỗi rollback: ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleImportFile = async (rawJson: string) => {
-    setBusy(true);
-    try {
-      const draft = await importMapJSON(rawJson);
-      await loadMaps(draft.id);
-      showToast('ok', `Đã import Draft v${draft.version} (${draft.nodes.length} node)`);
-    } catch (err) {
-      showToast('err', `Lỗi import: ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setBusy(false);
+  const handleToggleLayer = (layerId: string, enabled: boolean) => {
+    if (!currentMap) return;
+    setCurrentMap({
+      ...currentMap,
+      layers: currentMap.layers.map((l) => (l.id === layerId ? { ...l, enabled } : l)),
+    });
+    if (currentMap.status === 'DRAFT') {
+      setMapDirty(true);
     }
   };
 
   const handleStudioClickFloor = useCallback(
     (pt: Point2D) => {
       if (!currentMap || currentMap.status !== 'DRAFT') return;
-      if (studioTool === 'add_node') {
-        const id = `${activeSubMapId}_U_${Date.now().toString(36).slice(-4).toUpperCase()}`;
+      const floor = currentMap.floors.find((f) => f.id === activeFloorId);
+      const zMm = floor?.zMm ?? 0;
+
+      if (studioTool === 'add_location') {
+        const id = `LOC-${activeFloorId}-${Date.now().toString(36).slice(-4).toUpperCase()}`;
         setCurrentMap({
           ...currentMap,
-          nodes: [...currentMap.nodes, { id, subMapId: activeSubMapId, kind: nodeKind, xMm: pt.x, yMm: pt.y }],
+          locations: [
+            ...currentMap.locations,
+            {
+              id,
+              floorId: activeFloorId,
+              kind: locationKind,
+              xMm: pt.x,
+              yMm: pt.y,
+              zMm,
+              approachDegs: [0, 180],
+              sizeMm: { lengthMm: 1200, widthMm: 1000, heightMm: 1400 },
+              maxPayloadKg: 1500,
+              enabled: true,
+            },
+          ],
         });
         setMapDirty(true);
-        showToast('ok', `Thêm node ${id} (${nodeKind}) tại (${pt.x}, ${pt.y})`);
+        showToast('ok', `Thêm vị trí T2 ${id} (${locationKind}) tại (${pt.x}, ${pt.y})`);
+      } else if (studioTool === 'add_node') {
+        if (!activeDirectLayerId) {
+          showToast('err', 'Chưa có lớp DIRECT để thêm GraphNode');
+          return;
+        }
+        const nid = `${activeFloorId}_U_${Date.now().toString(36).slice(-4).toUpperCase()}`;
+        setCurrentMap({
+          ...currentMap,
+          layers: currentMap.layers.map((ly) =>
+            ly.id === activeDirectLayerId && ly.controlMode === 'DIRECT'
+              ? {
+                  ...ly,
+                  graph: {
+                    nodes: [
+                      ...(ly.graph?.nodes ?? []),
+                      { id: nid, floorId: activeFloorId, xMm: pt.x, yMm: pt.y },
+                    ],
+                    edges: ly.graph?.edges ?? [],
+                  },
+                }
+              : ly,
+          ),
+        });
+        setMapDirty(true);
+        showToast('ok', `Thêm GraphNode ${nid} vào ${activeDirectLayerId}`);
       } else if (studioTool === 'add_zone') {
         if (!zoneCornerA) {
           setZoneCornerA(pt);
@@ -266,10 +341,9 @@ export function App() {
               ...currentMap.zones,
               {
                 id: zid,
-                subMapId: activeSubMapId,
+                floorId: activeFloorId,
                 name: `SafeArea ${zid}`,
                 kind: 'SAFE_AREA',
-                safetyZone: activeZone,
                 polygon: [
                   { x: minX, y: minY },
                   { x: maxX, y: minY },
@@ -285,11 +359,11 @@ export function App() {
         }
       }
     },
-    [currentMap, studioTool, activeSubMapId, nodeKind, zoneCornerA, activeZone, showToast],
+    [currentMap, studioTool, activeFloorId, locationKind, activeDirectLayerId, zoneCornerA, showToast],
   );
 
   const handleStudioClickNode = useCallback(
-    (node: MapNode) => {
+    (node: GraphNode) => {
       if (!currentMap || currentMap.status !== 'DRAFT' || studioTool !== 'add_edge') return;
       if (!edgeFromId) {
         setEdgeFromId(node.id);
@@ -299,28 +373,81 @@ export function App() {
         setEdgeFromId(null);
         return;
       }
-      const from = currentMap.nodes.find((n) => n.id === edgeFromId);
+      const layer = currentMap.layers.find((l) => l.id === activeDirectLayerId);
+      const from = layer?.graph?.nodes.find((n) => n.id === edgeFromId);
       const len = from ? Math.hypot(node.xMm - from.xMm, node.yMm - from.yMm) : 0;
       const eid = `E_${edgeFromId}_${node.id}_${Date.now().toString(36).slice(-3)}`;
       setCurrentMap({
         ...currentMap,
-        edges: [
-          ...currentMap.edges,
-          { id: eid, subMapId: activeSubMapId, from: edgeFromId, to: node.id, bidirectional: edgeBi, lengthMm: len },
-        ],
+        layers: currentMap.layers.map((ly) =>
+          ly.id === activeDirectLayerId && ly.graph
+            ? {
+                ...ly,
+                graph: {
+                  ...ly.graph,
+                  edges: [
+                    ...ly.graph.edges,
+                    {
+                      id: eid,
+                      floorId: activeFloorId,
+                      from: edgeFromId,
+                      to: node.id,
+                      shape: 'LINE',
+                      bidirectional: edgeBi,
+                      lengthMm: len,
+                    },
+                  ],
+                },
+              }
+            : ly,
+        ),
       });
       setEdgeFromId(null);
       setMapDirty(true);
       showToast('ok', `Nối cạnh ${edgeFromId} ${edgeBi ? '↔' : '→'} ${node.id}`);
     },
-    [currentMap, studioTool, edgeFromId, activeSubMapId, edgeBi, showToast],
+    [currentMap, studioTool, edgeFromId, activeDirectLayerId, activeFloorId, edgeBi, showToast],
   );
 
-  const handleUpdateFrame = (frameId: string, patch: Partial<AffineFrame>) => {
+  const handleUpdateFrameMatrix = (
+    layerId: string,
+    floorId: string,
+    patch: Partial<Matrix2D>,
+    tzMm?: number,
+  ) => {
     if (!currentMap || currentMap.status !== 'DRAFT') return;
     setCurrentMap({
       ...currentMap,
-      frames: currentMap.frames.map((f) => (f.id === frameId ? { ...f, ...patch } : f)),
+      layers: currentMap.layers.map((ly) => {
+        if (ly.id !== layerId) return ly;
+        let updated = false;
+        const nextFrames = ly.frames.map((fr) => {
+          if (!updated && fr.floorId === floorId && !fr.deviceId) {
+            updated = true;
+            return {
+              ...fr,
+              matrix: { ...fr.matrix, ...patch },
+              tzMm: tzMm !== undefined ? tzMm : fr.tzMm,
+            };
+          }
+          return fr;
+        });
+        if (!updated) {
+          return {
+            ...ly,
+            frames: ly.frames.map((fr) =>
+              fr.floorId === floorId
+                ? {
+                    ...fr,
+                    matrix: { ...fr.matrix, ...patch },
+                    tzMm: tzMm !== undefined ? tzMm : fr.tzMm,
+                  }
+                : fr,
+            ),
+          };
+        }
+        return { ...ly, frames: nextFrames };
+      }),
     });
     setMapDirty(true);
   };
@@ -347,18 +474,18 @@ export function App() {
               className={`tab-btn${mode === 'studio' ? ' active' : ''}`}
               onClick={() => setMode('studio')}
             >
-              Map Studio 2D
+              Map Studio 3 Tầng
             </button>
           </div>
-          {currentMap && currentMap.subMaps.length > 0 && (
+          {currentMap && currentMap.floors.length > 0 && (
             <select
               className="floor-select"
-              value={activeSubMapId}
-              onChange={(e) => setActiveSubMapId(e.target.value)}
+              value={activeFloorId}
+              onChange={(e) => setActiveFloorId(e.target.value)}
             >
-              {currentMap.subMaps.map((sm) => (
-                <option key={sm.id} value={sm.id}>
-                  {sm.name} ({sm.id})
+              {currentMap.floors.map((fl) => (
+                <option key={fl.id} value={fl.id}>
+                  {fl.name} ({fl.id})
                 </option>
               ))}
             </select>
@@ -386,7 +513,8 @@ export function App() {
           selectedId={selectedId}
           moveTarget={selectedDevice?.ref.class === 'asrs' ? null : pickedPoint}
           map={currentMap}
-          activeSubMapId={activeSubMapId}
+          activeFloorId={activeFloorId}
+          activeDirectLayerId={activeDirectLayerId}
           studioMode={mode === 'studio'}
           studioTool={studioTool}
           edgeFromNodeId={edgeFromId}
@@ -399,28 +527,33 @@ export function App() {
         <div className="right-col">
           {mode === 'studio' ? (
             <MapStudioPanel
+              siteMap={siteMap}
+              warehouseId={warehouseId}
               map={currentMap}
+              activeFloorId={activeFloorId}
+              activeDirectLayerId={activeDirectLayerId}
               versions={mapVersions}
               dirty={mapDirty}
               busy={busy}
               tool={studioTool}
-              nodeKind={nodeKind}
+              locationKind={locationKind}
               edgeBidirectional={edgeBi}
+              onSelectWarehouse={handleSelectWarehouse}
+              onSelectDirectLayer={setActiveDirectLayerId}
+              onToggleLayer={handleToggleLayer}
               onToolChange={(t) => {
                 setStudioTool(t);
                 setEdgeFromId(null);
                 setZoneCornerA(null);
               }}
-              onNodeKindChange={setNodeKind}
+              onLocationKindChange={setLocationKind}
               onEdgeBiChange={setEdgeBi}
               onGenerate={handleGenerateMap}
               onNewDraftFromCurrent={handleNewDraftFromCurrent}
               onSaveDraft={handleSaveDraft}
               onPublish={handlePublish}
-              onRollback={handleRollback}
-              onSelectVersion={(id) => loadMaps(id)}
-              onUpdateFrame={handleUpdateFrame}
-              onImportFile={handleImportFile}
+              onSelectVersion={(id) => loadWarehouseMaps(warehouseId, id)}
+              onUpdateFrameMatrix={handleUpdateFrameMatrix}
             />
           ) : (
             <>

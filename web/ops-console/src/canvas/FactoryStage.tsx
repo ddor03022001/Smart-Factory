@@ -1,7 +1,12 @@
 import { useEffect, useRef } from 'react';
 import { Application, Container, Graphics, Text } from 'pixi.js';
 import type { Device, DeviceStatus } from '../types/canonical';
-import type { FactoryMap, MapNode, NodeKind, ZoneKind } from '../types/spatial';
+import type {
+  GraphNode,
+  LocationKind,
+  WarehouseMap,
+  ZoneKind,
+} from '../types/spatial';
 import {
   ASRS_VISUAL_OFFSET_X_MM,
   defaultCamera,
@@ -14,14 +19,15 @@ import {
   type Point2D,
 } from './viewport';
 
-export type StudioTool = 'select' | 'add_node' | 'add_edge' | 'add_zone';
+export type StudioTool = 'select' | 'add_location' | 'add_node' | 'add_edge' | 'add_zone';
 
 interface Props {
   devices: Device[];
   selectedId: string | null;
   moveTarget: Point2D | null;
-  map: FactoryMap | null;
-  activeSubMapId: string;
+  map: WarehouseMap | null;
+  activeFloorId: string;
+  activeDirectLayerId: string;
   studioMode: boolean;
   studioTool: StudioTool;
   edgeFromNodeId: string | null;
@@ -29,7 +35,7 @@ interface Props {
   onSelectDevice: (id: string) => void;
   onPickFloorPoint: (pt: Point2D) => void;
   onStudioClickFloor: (pt: Point2D) => void;
-  onStudioClickNode: (node: MapNode) => void;
+  onStudioClickNode: (node: GraphNode) => void;
 }
 
 interface RenderNode {
@@ -58,18 +64,22 @@ function statusColor(online: boolean, status?: DeviceStatus): number {
   }
 }
 
-function nodeColor(kind: NodeKind): number {
+function locationColor(kind: LocationKind): number {
   switch (kind) {
     case 'RACK_SLOT':
       return 0x6366f1;
     case 'HANDOVER':
       return 0x06b6d4;
+    case 'WORKSTATION':
+      return 0x0ea5e9;
     case 'CHARGER':
       return 0x22c55e;
-    case 'ELEVATOR':
+    case 'ELEVATOR_DOOR':
       return 0xa855f7;
-    default:
-      return 0x475569;
+    case 'DOOR':
+      return 0xf97316;
+    case 'BUFFER':
+      return 0xeab308;
   }
 }
 
@@ -89,7 +99,8 @@ export function FactoryStage({
   selectedId,
   moveTarget,
   map,
-  activeSubMapId,
+  activeFloorId,
+  activeDirectLayerId,
   studioMode,
   studioTool,
   edgeFromNodeId,
@@ -106,7 +117,8 @@ export function FactoryStage({
     selectedId,
     moveTarget,
     map,
-    activeSubMapId,
+    activeFloorId,
+    activeDirectLayerId,
     studioMode,
     studioTool,
     edgeFromNodeId,
@@ -122,7 +134,8 @@ export function FactoryStage({
     selectedId,
     moveTarget,
     map,
-    activeSubMapId,
+    activeFloorId,
+    activeDirectLayerId,
     studioMode,
     studioTool,
     edgeFromNodeId,
@@ -201,26 +214,36 @@ export function FactoryStage({
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
 
-      // Studio Add-Edge tool hits map nodes first.
+      // Studio Add-Edge hits DIRECT layer graph nodes first.
       if (st.studioMode && st.studioTool === 'add_edge' && st.map) {
-        let hitNode: MapNode | null = null;
-        let best = 18;
-        for (const n of st.map.nodes) {
-          if (n.subMapId !== st.activeSubMapId) continue;
-          const sp = worldToScreen(n.xMm, n.yMm, camRef.current, rect.width, rect.height);
-          const d = Math.hypot(sp.x - sx, sp.y - sy);
-          if (d < best) {
-            best = d;
-            hitNode = n;
+        const directLayer = st.map.layers.find(
+          (l) => l.id === st.activeDirectLayerId && l.controlMode === 'DIRECT',
+        );
+        if (directLayer?.graph) {
+          let hitNode: GraphNode | null = null;
+          let best = 18;
+          for (const n of directLayer.graph.nodes) {
+            if (n.floorId !== st.activeFloorId) continue;
+            const sp = worldToScreen(n.xMm, n.yMm, camRef.current, rect.width, rect.height);
+            const d = Math.hypot(sp.x - sx, sp.y - sy);
+            if (d < best) {
+              best = d;
+              hitNode = n;
+            }
           }
-        }
-        if (hitNode) {
-          st.onStudioClickNode(hitNode);
-          return;
+          if (hitNode) {
+            st.onStudioClickNode(hitNode);
+            return;
+          }
         }
       }
 
-      if (st.studioMode && (st.studioTool === 'add_node' || st.studioTool === 'add_zone')) {
+      if (
+        st.studioMode &&
+        (st.studioTool === 'add_location' ||
+          st.studioTool === 'add_node' ||
+          st.studioTool === 'add_zone')
+      ) {
         const w = screenToWorld(sx, sy, camRef.current, rect.width, rect.height);
         st.onStudioClickFloor({ x: snapMM(w.x, 500), y: snapMM(w.y, 500) });
         return;
@@ -230,7 +253,7 @@ export function FactoryStage({
       let hitId: string | null = null;
       let bestDist = 26;
       for (const dev of st.devices) {
-        const pos = deviceWorldPosition(dev, st.map?.frames);
+        const pos = deviceWorldPosition(dev, st.map, st.activeFloorId);
         const sp = worldToScreen(pos.x, pos.y, camRef.current, rect.width, rect.height);
         const d = Math.hypot(sp.x - sx, sp.y - sy);
         if (d < bestDist) {
@@ -301,18 +324,15 @@ export function FactoryStage({
             });
           }
 
-          // 2. Render Zones, Edges, and Nodes from Spatial Engine map (or fallback aisle frame)
+          // 2. Render Tier-2 zones & shared locations + Tier-3 enabled DIRECT graphs
           zoneG.clear();
           mapG.clear();
           const activeZones = new Set<string>();
 
           if (st.map) {
-            const nodeMap = new Map<string, MapNode>();
-            for (const n of st.map.nodes) nodeMap.set(n.id, n);
-
-            // Zones / SafeAreas
+            // Tier 2: Floor Zones
             for (const z of st.map.zones) {
-              if (z.subMapId !== st.activeSubMapId || z.polygon.length < 3) continue;
+              if (z.floorId !== st.activeFloorId || z.polygon.length < 3) continue;
               activeZones.add(z.id);
               const color = zoneColor(z.kind);
               const pts = z.polygon.map((p) => worldToScreen(p.x, p.y, cam, w, h));
@@ -327,65 +347,85 @@ export function FactoryStage({
               if (!lbl) {
                 lbl = new Text({
                   text: z.name,
-                  style: { fill: '#fca5a5', fontSize: 10, fontFamily: 'ui-monospace, monospace', fontWeight: '600' },
+                  style: {
+                    fill: '#fca5a5',
+                    fontSize: 10,
+                    fontFamily: 'ui-monospace, monospace',
+                    fontWeight: '600',
+                  },
                 });
                 zoneLabelLayer.addChild(lbl);
                 zoneLabels.set(z.id, lbl);
               }
-              lbl.text = z.safetyZone ? `${z.name} [${z.safetyZone}]` : z.name;
+              lbl.text = z.name;
               lbl.position.set(pts[0].x + 6, Math.min(...pts.map((p) => p.y)) + 4);
             }
 
-            // Edges
-            for (const e of st.map.edges) {
-              if (e.subMapId !== st.activeSubMapId) continue;
-              const from = nodeMap.get(e.from);
-              const to = nodeMap.get(e.to);
-              if (!from || !to || from.subMapId !== to.subMapId) continue;
-              const p1 = worldToScreen(from.xMm, from.yMm, cam, w, h);
-              const p2 = worldToScreen(to.xMm, to.yMm, cam, w, h);
-              const isHandover = from.kind === 'HANDOVER' || to.kind === 'HANDOVER';
-              mapG.moveTo(p1.x, p1.y).lineTo(p2.x, p2.y).stroke({
-                color: isHandover ? 0x06b6d4 : 0x334155,
-                alpha: isHandover ? 0.85 : 0.9,
-                width: isHandover ? 2.5 : 1.5,
-              });
-              if (!e.bidirectional) {
-                const mx = (p1.x + p2.x) / 2;
-                const my = (p1.y + p2.y) / 2;
-                const ang = Math.atan2(p2.y - p1.y, p2.x - p1.x);
+            // Tier 3: Enabled DIRECT device layers (graph edges + nodes)
+            for (const layer of st.map.layers) {
+              if (!layer.enabled || layer.controlMode !== 'DIRECT' || !layer.graph) continue;
+              const nodeMap = new Map<string, GraphNode>();
+              for (const n of layer.graph.nodes) nodeMap.set(n.id, n);
+
+              for (const e of layer.graph.edges) {
+                if (e.floorId !== st.activeFloorId) continue;
+                const from = nodeMap.get(e.from);
+                const to = nodeMap.get(e.to);
+                if (!from || !to) continue;
+                const p1 = worldToScreen(from.xMm, from.yMm, cam, w, h);
+                const p2 = worldToScreen(to.xMm, to.yMm, cam, w, h);
+                mapG.moveTo(p1.x, p1.y).lineTo(p2.x, p2.y).stroke({
+                  color: 0x334155,
+                  alpha: 0.9,
+                  width: 1.5,
+                });
+                if (!e.bidirectional) {
+                  const mx = (p1.x + p2.x) / 2;
+                  const my = (p1.y + p2.y) / 2;
+                  const ang = Math.atan2(p2.y - p1.y, p2.x - p1.x);
+                  mapG
+                    .moveTo(mx, my)
+                    .lineTo(mx - 8 * Math.cos(ang - 0.5), my - 8 * Math.sin(ang - 0.5))
+                    .moveTo(mx, my)
+                    .lineTo(mx - 8 * Math.cos(ang + 0.5), my - 8 * Math.sin(ang + 0.5))
+                    .stroke({ color: 0x38bdf8, width: 1.5 });
+                }
+              }
+
+              for (const n of layer.graph.nodes) {
+                if (n.floorId !== st.activeFloorId) continue;
+                const p = worldToScreen(n.xMm, n.yMm, cam, w, h);
+                const isEdgeOrigin = st.edgeFromNodeId === n.id;
                 mapG
-                  .moveTo(mx, my)
-                  .lineTo(mx - 8 * Math.cos(ang - 0.5), my - 8 * Math.sin(ang - 0.5))
-                  .moveTo(mx, my)
-                  .lineTo(mx - 8 * Math.cos(ang + 0.5), my - 8 * Math.sin(ang + 0.5))
-                  .stroke({ color: 0x38bdf8, width: 1.5 });
+                  .circle(p.x, p.y, isEdgeOrigin ? 5.5 : 3.5)
+                  .fill({ color: isEdgeOrigin ? 0xfacc15 : 0x475569, alpha: 0.9 })
+                  .stroke({ color: isEdgeOrigin ? 0xfacc15 : 0x0f172a, width: isEdgeOrigin ? 2 : 1 });
               }
             }
 
-            // Nodes
-            for (const n of st.map.nodes) {
-              if (n.subMapId !== st.activeSubMapId) continue;
-              const p = worldToScreen(n.xMm, n.yMm, cam, w, h);
-              const c = nodeColor(n.kind);
-              const isEdgeOrigin = st.edgeFromNodeId === n.id;
-              if (n.kind === 'RACK_SLOT') {
-                const sz = Math.max(8, 360 * cam.scale);
+            // Tier 2: Shared physical locations (vendor-neutral)
+            for (const loc of st.map.locations) {
+              if (loc.floorId !== st.activeFloorId) continue;
+              const p = worldToScreen(loc.xMm, loc.yMm, cam, w, h);
+              const c = locationColor(loc.kind);
+              const alpha = loc.enabled ? 1 : 0.3;
+              if (loc.kind === 'RACK_SLOT') {
+                const sz = Math.max(9, 420 * cam.scale);
                 mapG
                   .roundRect(p.x - sz / 2, p.y - sz / 2, sz, sz, 3)
-                  .fill({ color: c, alpha: 0.2 })
-                  .stroke({ color: isEdgeOrigin ? 0xfacc15 : c, width: isEdgeOrigin ? 2 : 1 });
+                  .fill({ color: c, alpha: 0.22 * alpha })
+                  .stroke({ color: c, alpha, width: 1.2 });
               } else {
-                const r = n.kind === 'HANDOVER' || n.kind === 'ELEVATOR' ? 6 : 4;
+                const r = loc.kind === 'HANDOVER' || loc.kind === 'ELEVATOR_DOOR' ? 6.5 : 5;
                 mapG
                   .circle(p.x, p.y, r)
-                  .fill({ color: c, alpha: 0.9 })
-                  .stroke({ color: isEdgeOrigin ? 0xfacc15 : 0x0f172a, width: isEdgeOrigin ? 2.5 : 1 });
+                  .fill({ color: c, alpha: 0.9 * alpha })
+                  .stroke({ color: 0x0f172a, width: 1.2 });
               }
             }
           } else {
-            // Fallback visual rail before any map is published
-            const laneTop = worldToScreen(ASRS_VISUAL_OFFSET_X_MM - 1100, 12000, cam, w, h);
+            // Fallback aisle outline before any WarehouseMap is loaded
+            const laneTop = worldToScreen(ASRS_VISUAL_OFFSET_X_MM - 1100, 10000, cam, w, h);
             const laneBot = worldToScreen(ASRS_VISUAL_OFFSET_X_MM + 1100, -500, cam, w, h);
             zoneG
               .roundRect(laneTop.x, laneTop.y, laneBot.x - laneTop.x, laneBot.y - laneTop.y, 6)
@@ -401,7 +441,7 @@ export function FactoryStage({
             }
           }
 
-          // 3. Draw target crosshair or first SafeArea corner marker
+          // 3. Target crosshair or first SafeArea corner marker
           targetG.clear();
           if (!st.studioMode && st.moveTarget) {
             const tp = worldToScreen(st.moveTarget.x, st.moveTarget.y, cam, w, h);
@@ -419,23 +459,32 @@ export function FactoryStage({
             targetG.circle(zp.x, zp.y, 7).stroke({ color: 0xef4444, width: 2 });
           }
 
-          // 4. Sync & interpolate live devices via Affine frames
+          // 4. Live devices via 6-DOF LayerFrames
           const seen = new Set<string>();
           for (const dev of st.devices) {
             const id = dev.ref.id;
             seen.add(id);
-            const target = deviceWorldPosition(dev, st.map?.frames);
+            const target = deviceWorldPosition(dev, st.map, st.activeFloorId);
             let node = deviceNodes.get(id);
             if (!node) {
               const container = new Container();
               const body = new Graphics();
               const label = new Text({
                 text: id,
-                style: { fill: '#f8fafc', fontSize: 11, fontFamily: 'ui-monospace, monospace', fontWeight: '700' },
+                style: {
+                  fill: '#f8fafc',
+                  fontSize: 11,
+                  fontFamily: 'ui-monospace, monospace',
+                  fontWeight: '700',
+                },
               });
               const subLabel = new Text({
                 text: '',
-                style: { fill: '#94a3b8', fontSize: 10, fontFamily: 'ui-monospace, monospace' },
+                style: {
+                  fill: '#94a3b8',
+                  fontSize: 10,
+                  fontFamily: 'ui-monospace, monospace',
+                },
               });
               container.addChild(body, label, subLabel);
               deviceLayer.addChild(container);
@@ -475,8 +524,8 @@ export function FactoryStage({
                 .rect(28, 14 - 28 * zPct, 5, 28 * zPct)
                 .fill({ color: 0x38bdf8 });
               node.label.position.set(-24, -28);
-              node.subLabel.text = `W(${Math.round(node.curX)},${Math.round(node.curY)}) Z:${Math.round(node.curZ)}`;
-              node.subLabel.position.set(-42, 15);
+              node.subLabel.text = `WH(${Math.round(node.curX)},${Math.round(node.curY)}) Z:${Math.round(node.curZ)}`;
+              node.subLabel.position.set(-46, 15);
             } else {
               node.body
                 .roundRect(-14, -14, 28, 28, 5)
@@ -514,18 +563,20 @@ export function FactoryStage({
   }, []);
 
   const hint = studioMode
-    ? studioTool === 'add_node'
-      ? 'Studio: Click lên bản đồ để thêm Node (snap 500mm)'
-      : studioTool === 'add_edge'
-        ? edgeFromNodeId
-          ? `Studio: Chọn Node đích nối từ ${edgeFromNodeId}`
-          : 'Studio: Click Node nguồn để nối cạnh Edge'
-        : studioTool === 'add_zone'
-          ? zoneCornerA
-            ? 'Studio: Click góc đối diện để đóng khung SafeArea'
-            : 'Studio: Click góc thứ 1 để vẽ vùng SafeArea'
-          : 'Studio: Kéo dịch · Cuộn zoom · Chọn công cụ vẽ bên phải'
-    : 'Kéo dịch bản đồ · Cuộn zoom · Click sàn chọn tọa độ MOVE · Vị trí đã quy đổi Affine';
+    ? studioTool === 'add_location'
+      ? 'Studio: Click lên bản đồ để thêm Location chung Tầng 2 (snap 500mm)'
+      : studioTool === 'add_node'
+        ? 'Studio: Click lên bản đồ để thêm GraphNode cho lớp DIRECT đang chọn'
+        : studioTool === 'add_edge'
+          ? edgeFromNodeId
+            ? `Studio: Chọn GraphNode đích nối từ ${edgeFromNodeId}`
+            : 'Studio: Click GraphNode nguồn để nối cạnh Edge'
+          : studioTool === 'add_zone'
+            ? zoneCornerA
+              ? 'Studio: Click góc đối diện để đóng khung SafeArea'
+              : 'Studio: Click góc thứ 1 để vẽ vùng SafeArea'
+            : 'Studio 3 tầng: Kéo dịch · Cuộn zoom · Bật/tắt lớp thiết bị bên phải'
+    : 'Kéo dịch bản đồ · Cuộn zoom · Click sàn chọn tọa độ MOVE · Quy đổi Affine 6-DOF theo tầng';
 
   return (
     <div className="stage-wrap">

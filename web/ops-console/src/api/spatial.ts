@@ -1,5 +1,12 @@
 import { APIError } from './client';
-import type { FactoryMap, GenerateMapRequest, MapSummary } from '../types/spatial';
+import type {
+  GenerateWarehouseMapRequest,
+  PublishWarehouseResponse,
+  SiteMap,
+  WarehouseLocationsResponse,
+  WarehouseMap,
+  WarehouseMapSummary,
+} from '../types/spatial';
 
 async function spatialReq<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
@@ -12,61 +19,100 @@ async function spatialReq<T>(url: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
-export async function fetchActiveMap(site?: string): Promise<FactoryMap | null> {
-  const q = site ? `?site=${encodeURIComponent(site)}` : '';
+export async function fetchActiveSiteMap(siteId: string): Promise<SiteMap | null> {
   try {
-    return await spatialReq<FactoryMap>(`/api/v1/maps/active${q}`);
+    return await spatialReq<SiteMap>(`/api/v1/sites/${encodeURIComponent(siteId)}/maps/active`);
   } catch (err) {
     if (err instanceof APIError && err.status === 404) return null;
     throw err;
   }
 }
 
-export function listMaps(site?: string): Promise<MapSummary[]> {
-  const q = site ? `?site=${encodeURIComponent(site)}` : '';
-  return spatialReq<MapSummary[]>(`/api/v1/maps${q}`);
+export async function fetchActiveWarehouseMap(warehouseId: string): Promise<WarehouseMap | null> {
+  try {
+    return await spatialReq<WarehouseMap>(
+      `/api/v1/warehouses/${encodeURIComponent(warehouseId)}/map/active`,
+    );
+  } catch (err) {
+    if (err instanceof APIError && err.status === 404) return null;
+    throw err;
+  }
 }
 
-export function fetchMapById(id: string): Promise<FactoryMap> {
-  return spatialReq<FactoryMap>(`/api/v1/maps/${encodeURIComponent(id)}`);
+export function listWarehouseMaps(warehouseId: string): Promise<WarehouseMapSummary[]> {
+  return spatialReq<WarehouseMapSummary[]>(
+    `/api/v1/warehouses/${encodeURIComponent(warehouseId)}/maps`,
+  );
 }
 
-export function createDraftMap(map: Partial<FactoryMap>): Promise<FactoryMap> {
-  return spatialReq<FactoryMap>('/api/v1/maps', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(map),
-  });
+export function fetchWarehouseMapById(warehouseId: string, id: string): Promise<WarehouseMap> {
+  return spatialReq<WarehouseMap>(
+    `/api/v1/warehouses/${encodeURIComponent(warehouseId)}/maps/${encodeURIComponent(id)}`,
+  );
 }
 
-export function updateDraftMap(id: string, map: FactoryMap): Promise<FactoryMap> {
-  return spatialReq<FactoryMap>(`/api/v1/maps/${encodeURIComponent(id)}`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(map),
-  });
+export function createWarehouseDraft(
+  warehouseId: string,
+  map: Partial<WarehouseMap>,
+): Promise<WarehouseMap> {
+  return spatialReq<WarehouseMap>(
+    `/api/v1/warehouses/${encodeURIComponent(warehouseId)}/maps`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(map),
+    },
+  );
 }
 
-export function publishMap(id: string): Promise<FactoryMap> {
-  return spatialReq<FactoryMap>(`/api/v1/maps/${encodeURIComponent(id)}/publish`, { method: 'POST' });
+export function updateWarehouseDraft(
+  warehouseId: string,
+  id: string,
+  map: WarehouseMap,
+): Promise<WarehouseMap> {
+  return spatialReq<WarehouseMap>(
+    `/api/v1/warehouses/${encodeURIComponent(warehouseId)}/maps/${encodeURIComponent(id)}`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(map),
+    },
+  );
 }
 
-export function rollbackMap(id: string): Promise<FactoryMap> {
-  return spatialReq<FactoryMap>(`/api/v1/maps/${encodeURIComponent(id)}/rollback`, { method: 'POST' });
+export function publishWarehouseMap(
+  warehouseId: string,
+  id: string,
+): Promise<PublishWarehouseResponse> {
+  return spatialReq<PublishWarehouseResponse>(
+    `/api/v1/warehouses/${encodeURIComponent(warehouseId)}/maps/${encodeURIComponent(id)}/publish`,
+    { method: 'POST' },
+  );
 }
 
-export function generateMap(req: GenerateMapRequest): Promise<FactoryMap> {
-  return spatialReq<FactoryMap>('/api/v1/maps/generate', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(req),
-  });
+export function generateWarehouseMap(
+  warehouseId: string,
+  req: GenerateWarehouseMapRequest,
+): Promise<WarehouseMap> {
+  return spatialReq<WarehouseMap>(
+    `/api/v1/warehouses/${encodeURIComponent(warehouseId)}/maps/generate`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req),
+    },
+  );
 }
 
-export function importMapJSON(rawJson: string): Promise<FactoryMap> {
-  return spatialReq<FactoryMap>('/api/v1/maps/import', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: rawJson,
-  });
+export function fetchWarehouseLocations(
+  warehouseId: string,
+  opts?: { floorId?: string; onlyEnabled?: boolean },
+): Promise<WarehouseLocationsResponse> {
+  const params = new URLSearchParams();
+  if (opts?.floorId) params.set('floorId', opts.floorId);
+  if (opts?.onlyEnabled) params.set('onlyEnabled', 'true');
+  const q = params.toString() ? `?${params.toString()}` : '';
+  return spatialReq<WarehouseLocationsResponse>(
+    `/api/v1/warehouses/${encodeURIComponent(warehouseId)}/locations${q}`,
+  );
 }

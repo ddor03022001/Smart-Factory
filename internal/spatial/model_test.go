@@ -5,99 +5,115 @@ import (
 	"testing"
 )
 
-func TestGenerateWarehouseMapValidAndQueries(t *testing.T) {
-	m := GenerateWarehouseMap(GenerateRequest{Site: "SITE01", SafetyZoneName: "ZONE_A"})
-	if err := m.Validate(); err != nil {
-		t.Fatalf("generated map invalid: %v", err)
+func TestGenerateDemoValidAndTransforms(t *testing.T) {
+	site, wh := GenerateDemo(DemoRequest{
+		SiteID: "CHU_LAI_01", WarehouseID: "WH_MAIN_01",
+	})
+	if err := site.Validate(); err != nil {
+		t.Fatalf("site invalid: %v", err)
 	}
-	if len(m.SubMaps) != 2 || len(m.Frames) != 2 || len(m.Zones) != 1 {
-		t.Fatalf("unexpected counts: subMaps=%d frames=%d zones=%d", len(m.SubMaps), len(m.Frames), len(m.Zones))
-	}
-
-	// AS/RS local (0, 1500, 800) maps to (-3000, 1500, 800) via "asrs" frame.
-	world, err := m.ToWorld("asrs", "GANTRY_001", Point3D{X: 0, Y: 1500, Z: 800})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if world.X != -3000 || world.Y != 1500 || world.Z != 800 {
-		t.Fatalf("asrs world = %+v", world)
+	if err := wh.Validate(); err != nil {
+		t.Fatalf("warehouse invalid: %v", err)
 	}
 
-	// Handover origin (0, 0) lies inside SAFE_HANDOVER_A.
-	hits := m.ZonesAt("F1", Point2D{X: 0, Y: 0}, ZoneSafeArea)
-	if len(hits) != 1 || hits[0].SafetyZone != "ZONE_A" {
-		t.Fatalf("safe areas at (0,0) = %+v", hits)
+	// Shared Tier-2 location PORT-HANDOVER-01 binds cleanly to BOTH vendors differently.
+	asrsBind, ok := wh.ResolveBinding("layer-asrs-s7", "PORT-HANDOVER-01")
+	if !ok || asrsBind.PLCAddr == nil || asrsBind.PLCAddr.Area != 0 {
+		t.Fatalf("asrs binding = %+v ok=%v", asrsBind, ok)
 	}
-	if hits := m.ZonesAt("F1", Point2D{X: 5000, Y: 5000}, ZoneSafeArea); len(hits) != 0 {
-		t.Fatalf("unexpected safe area hit at (5000,5000): %+v", hits)
+	shBind, ok := wh.ResolveBinding("layer-shuttle-4w", "PORT-HANDOVER-01")
+	if !ok || shBind.NodeID != "F1_N_0_0" {
+		t.Fatalf("shuttle binding = %+v ok=%v", shBind, ok)
 	}
 
-	// Nearest node to (-3010, 20) on F1 should be ASRS_RAIL_1.
-	n, dist, ok := m.NearestNode("F1", Point2D{X: -3010, Y: 20}, 200)
-	if !ok || n.ID != "ASRS_RAIL_1" || dist > 30 {
-		t.Fatalf("nearest = %+v dist=%v ok=%v", n, dist, ok)
+	// Elevator elevation equals floor.ZMM + door.ZOffsetMM.
+	z1, ok1 := wh.ElevatorDoorZ("ELEV_01", "F1")
+	z2, ok2 := wh.ElevatorDoorZ("ELEV_01", "F2")
+	if !ok1 || !ok2 || z1 != 0 || z2 != 2000 {
+		t.Fatalf("elevator door Z = (%v,%v) ok=(%v,%v)", z1, z2, ok1, ok2)
+	}
+
+	// Full coordinate chain: Device Local -> Floor -> Warehouse -> Site (with warehouse rotated 90 deg at (5000, 1000)).
+	site.Warehouses[0].OriginWorld = Point3D{X: 5000, Y: 1000, Z: 0}
+	site.Warehouses[0].RotDeg = 90
+	// AS/RS local (0, 2000, 500) -> Warehouse (1500, 2000, 500) -> Site rotated 90 deg CCW = (5000 - 2000, 1000 + 1500, 500) = (3000, 2500, 500).
+	whPt, err := wh.LocalToWarehouse("", "asrs", "GANTRY_001", "F1", Point3D{X: 0, Y: 2000, Z: 500})
+	if err != nil || !almostEq(whPt.X, 1500) || !almostEq(whPt.Y, 2000) || !almostEq(whPt.Z, 500) {
+		t.Fatalf("LocalToWarehouse = %+v err=%v", whPt, err)
+	}
+	sitePt, err := wh.LocalToSite(&site, "", "asrs", "GANTRY_001", "F1", Point3D{X: 0, Y: 2000, Z: 500})
+	if err != nil || !almostEq(sitePt.X, 3000) || !almostEq(sitePt.Y, 2500) || !almostEq(sitePt.Z, 500) {
+		t.Fatalf("LocalToSite = %+v err=%v", sitePt, err)
+	}
+
+	// Toggling a layer off excludes it from class-level FrameFor lookup.
+	wh.Layers[0].Enabled = false
+	if _, _, ok := wh.FrameFor("", "asrs", "GANTRY_001", "F1"); ok {
+		t.Fatal("disabled layer should not match default FrameFor")
+	}
+	if _, _, ok := wh.FrameFor("layer-asrs-s7", "asrs", "GANTRY_001", "F1"); !ok {
+		t.Fatal("explicit layerID lookup should still resolve disabled layer")
 	}
 }
 
-func TestValidateRejectsBrokenMaps(t *testing.T) {
-	base := func() FactoryMap {
-		return FactoryMap{
-			Site:    "S1",
-			Name:    "M",
-			SubMaps: []SubMap{{ID: "F1", Name: "Floor 1", Floor: 1}},
-			Nodes: []Node{
-				{ID: "N1", SubMapID: "F1", Kind: NodeTravel, XMM: 0, YMM: 0},
-				{ID: "N2", SubMapID: "F1", Kind: NodeTravel, XMM: 1000, YMM: 0},
-			},
-		}
+func TestWarehouseMapValidateRules(t *testing.T) {
+	_, base := GenerateDemo(DemoRequest{})
+	clone := func() WarehouseMap {
+		_, w := GenerateDemo(DemoRequest{})
+		return w
 	}
 
 	cases := []struct {
 		name   string
-		mutate func(*FactoryMap)
+		mutate func(*WarehouseMap)
 	}{
-		{"no submaps", func(m *FactoryMap) { m.SubMaps = nil }},
-		{"duplicate node", func(m *FactoryMap) { m.Nodes = append(m.Nodes, m.Nodes[0]) }},
-		{"unknown submap", func(m *FactoryMap) { m.Nodes[0].SubMapID = "NOPE" }},
-		{"bad kind", func(m *FactoryMap) { m.Nodes[0].Kind = "LASER" }},
-		{"dangling edge", func(m *FactoryMap) { m.Edges = []Edge{{ID: "E1", SubMapID: "F1", From: "N1", To: "GHOST"}} }},
-		{"self loop", func(m *FactoryMap) { m.Edges = []Edge{{ID: "E1", SubMapID: "F1", From: "N1", To: "N1"}} }},
-		{"bad polygon", func(m *FactoryMap) { m.Zones = []Zone{{ID: "Z1", SubMapID: "F1", Kind: ZoneSafeArea, Polygon: []Point2D{{0, 0}, {1, 1}}}} }},
-		{"duplicate frame", func(m *FactoryMap) { m.Frames = []Frame{{ID: "a"}, {ID: "a"}} }},
+		{"vendor managed cannot embed graph", func(w *WarehouseMap) {
+			w.Layers[0].Graph = &LayerGraph{Nodes: []GraphNode{{ID: "X", FloorID: "F1"}}}
+		}},
+		{"direct requires graph", func(w *WarehouseMap) {
+			w.Layers[1].Graph = nil
+		}},
+		{"direct binding wrong floor", func(w *WarehouseMap) {
+			w.Layers[1].Bindings[0].NodeID = "F2_N_0_0" // PORT-HANDOVER-01 is on F1
+		}},
+		{"vendor binding missing target", func(w *WarehouseMap) {
+			w.Layers[0].Bindings[0].PLCAddr = nil
+			w.Layers[0].Bindings[0].VendorStationID = ""
+		}},
+		{"duplicate locationId", func(w *WarehouseMap) {
+			w.Locations = append(w.Locations, w.Locations[0])
+		}},
+		{"elevator needs >=2 doors", func(w *WarehouseMap) {
+			w.Elevators[0].Doors = w.Elevators[0].Doors[:1]
+		}},
+		{"elevator door must point to ELEVATOR_DOOR", func(w *WarehouseMap) {
+			w.Elevators[0].Doors[0].LocationID = "PORT-HANDOVER-01"
+		}},
+		{"calibrated frame needs >=4 points", func(w *WarehouseMap) {
+			w.Layers[0].Frames[0].ControlPoints = w.Layers[0].Frames[0].ControlPoints[:3]
+		}},
+		{"location requires approachDegs", func(w *WarehouseMap) {
+			w.Locations[0].ApproachDegs = nil
+		}},
+	}
+	if err := base.Validate(); err != nil {
+		t.Fatalf("base invalid: %v", err)
 	}
 	for _, tc := range cases {
-		m := base()
-		tc.mutate(&m)
-		if err := m.Validate(); !errors.Is(err, ErrInvalidMap) {
+		w := clone()
+		tc.mutate(&w)
+		if err := w.Validate(); !errors.Is(err, ErrInvalidMap) {
 			t.Errorf("%s: err = %v, want ErrInvalidMap", tc.name, err)
 		}
 	}
 }
 
-func TestImportMegviiStyleMapJSON(t *testing.T) {
-	raw := `{
-		"name": "Hetu Floor 1",
-		"subMaps": [{
-			"id": 11,
-			"name": "PS Floor 1",
-			"mapType": 11,
-			"z": 1,
-			"nodes": [
-				{"id": "1001", "x": 0, "y": 0, "type": 1},
-				{"id": "1002", "x": 1500, "y": 0, "type": 2}
-			],
-			"edges": [{"from": "1001", "to": "1002", "bidirectional": true}],
-			"zones": [{"id": "Z102", "name": "Safe1", "type": 102, "polygon": [{"x":0,"y":0},{"x":1000,"y":0},{"x":1000,"y":1000}]}]
-		}]
-	}`
-	m, err := ImportMapJSON("SITE01", []byte(raw))
-	if err != nil {
-		t.Fatalf("ImportMapJSON: %v", err)
+func TestSiteMapValidateRejectsDuplicateWarehouse(t *testing.T) {
+	s := SiteMap{
+		SiteID: "S1", Name: "Site",
+		Warehouses: []WarehousePlacement{{WarehouseID: "WH1"}, {WarehouseID: "WH1"}},
 	}
-	if m.Site != "SITE01" || len(m.SubMaps) != 1 || len(m.Nodes) != 2 || len(m.Edges) != 1 || len(m.Zones) != 1 {
-		t.Fatalf("imported = %+v", m)
-	}
-	if m.Nodes[1].Kind != NodeRackSlot {
-		t.Fatalf("node 2 kind = %s, want RACK_SLOT", m.Nodes[1].Kind)
+	if err := s.Validate(); !errors.Is(err, ErrInvalidMap) {
+		t.Fatalf("duplicate warehouse err = %v, want ErrInvalidMap", err)
 	}
 }

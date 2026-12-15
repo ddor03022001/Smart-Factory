@@ -2,7 +2,7 @@
 
 Nền tảng Go điều khiển nhiều hãng thiết bị (Shuttle, AMR/AGV, AS/RS, thang máy, băng tải, cửa) qua **một ngôn ngữ chuẩn duy nhất**. Thiết kế dựa trên khảo sát chỉ-đọc hệ thống Megvii Hetu và kiến trúc đa hãng của dự án (`docs/01`–`09`).
 
-**Trạng thái:** Bước 1–2 đã có code chạy và test được (SDK adapter, shuttle ảo, safety E-Stop, registry, REST API, Docker). Các bước còn lại mới ở mức thiết kế.
+**Trạng thái:** Bước 1–3 đã có code chạy và test được (SDK adapter, shuttle ảo, AS/RS S7, safety E-Stop, registry, REST API, Spatial Engine bản đồ 3 tầng + OpenAPI 3 + Ops Console 2D). Các bước 4–6 còn ở mức thiết kế.
 
 ---
 
@@ -114,7 +114,7 @@ Mọi code mới — do người hay AI sinh — **phải đặt đúng vị tr�
 cmd/                             # Entry point (1 thư mục = 1 binary = 1 container)
   core-api/                      # REST API + device registry (:8080)
   safety-supervisor/             # Giám sát an toàn & E-Stop fast path
-  spatial-engine/                # Bản đồ đa tầng PostgreSQL + Affine + SafeArea (:8081)
+  spatial-engine/                # Bản đồ 3 tầng PostgreSQL + Affine 6-DOF (:8081)
   adapter-asrs-gantry/           # Adapter thiết bị 1: AS/RS Gantry PLC S7 (DB999)
   adapter-virtual-shuttle/       # Adapter thiết bị 2: Shuttle ảo
   # Thêm hãng mới: cmd/adapter-<hãng-hoặc-thiết-bị>/
@@ -139,14 +139,17 @@ simulators/                      # TOÀN BỘ THIẾT BỊ ẢO — 1 thư mục
 web/                             # GIAO DIỆN WEB — tách riêng hoàn toàn khỏi mã Go
   ops-console/                   # React + TypeScript + PixiJS 2D (:3000 Docker / :5173 dev)
 
+api/                             # ĐẶC TẢ HỢP ĐỒNG API (OpenAPI 3, không gắn dependency vào go.mod)
+  openapi/                       # Mỗi service có 1 file YAML (VD: spatial-engine.yaml, kiểm tra khớp 1-1 bằng test)
+
 test/                            # Test cấp hệ thống
   testutil/                      # Helper test dùng chung (Eventually, Collector)
   e2e/                           # Test liên service trên membus (không cần Docker)
-  integration/                   # Test thật với EMQX / PLC S7 (build tag: integration)
+  integration/                   # Test thật với EMQX / PostgreSQL / PLC S7 (build tag: integration)
 
-deploy/                          # docker-compose.yml, Dockerfile, postgres/init, .env.example
+deploy/                          # docker-compose.yml (gồm Swagger UI offline ở profile dev :8082), Dockerfile, postgres/init
 scripts/                         # env.ps1 (đặt cache Go/data sang ổ E:)
-docs/                            # Tài liệu thiết kế 01..10
+docs/                            # Tài liệu thiết kế 01..12
 ```
 
 ### Bảng kiểm nhanh trước khi tạo file mới
@@ -159,6 +162,7 @@ docs/                            # Tài liệu thiết kế 01..10
 | Bộ giả lập thiết bị / PLC ảo mới | `simulators/<tên>/` | Trong `pkg/adaptersdk/`, `internal/`, hay `tools/` |
 | Service lõi mới (`spatial`, `traffic`, `workflow`) | `internal/<tên>/` + `cmd/<tên>-engine/` | Trộn vào `internal/api/` hoặc `internal/adapters/` |
 | Giao diện Web (Bước 2–3) | `web/ops-console/` | Trong `cmd/` hay `pkg/` |
+| Đặc tả REST API (OpenAPI 3) | `api/openapi/<tên-service>.yaml` | Sinh từ annotation hoặc thêm thư viện Swagger vào `go.mod` |
 | Test unit / Test liên service / Test hạ tầng thật | Cạnh file `*_test.go` / `test/e2e/` / `test/integration/` | Bỏ qua không viết test |
 
 ---
@@ -192,7 +196,7 @@ docs/                            # Tài liệu thiết kế 01..10
 18. Test không dùng `time.Sleep` để chờ kết quả — dùng `testutil.Eventually`. Không dựa vào độ phân giải đồng hồ hệ điều hành (xem `seq` trong `internal/safety`).
 19. `go vet ./...`, `go test ./...` và `go build ./cmd/...` phải xanh 100% trước khi kết thúc lượt code. Lỗi luôn bọc bằng `%w`, không nuốt lỗi trừ khi có chú thích lý do.
 20. Cấu hình qua biến môi trường (`internal/platform/config`), không hard-code IP/mật khẩu; `.env` không commit.
-21. Dependency mới phải có lý do rõ; ưu tiên stdlib; simulator nặng dùng `go.mod` riêng trong `simulators/<tên>/` để không làm phình `go.mod` của lõi.
+21. Dependency mới phải có lý do rõ; ưu tiên stdlib; simulator nặng dùng `go.mod` riêng trong `simulators/<tên>/` để không làm phình `go.mod` của lõi. Đặc tả REST API đặt tại `api/openapi/<service>.yaml`, có test đối chiếu 1-1 với danh sách route đã đăng ký (không thêm thư viện Swagger/YAML vào `go.mod`) và xem qua container Swagger UI offline ở profile `dev`.
 
 ### Môi trường
 22. Ổ `C:\` hạn chế dung lượng: luôn `. .\scripts\env.ps1` trước khi chạy `go`/`docker` (cache và dữ liệu sang `E:\`).
@@ -208,7 +212,8 @@ go test ./...                                   # unit + e2e, không cần Docke
 Copy-Item deploy\.env.example deploy\.env       # đổi mật khẩu, bỏ # ở DATA_ROOT
 docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d
 docker compose -f deploy/docker-compose.yml --env-file deploy/.env --profile apps up -d --build
-go test -tags integration ./test/integration/...   # cần EMQX và/hoặc simulators/asrs-plc
+docker compose -f deploy/docker-compose.yml --env-file deploy/.env --profile apps --profile dev up -d  # bật thêm Swagger UI offline (:8082)
+go test -tags integration ./test/integration/...   # cần EMQX, PostgreSQL và/hoặc simulators/asrs-plc
 ```
 
 Hướng dẫn chi tiết cho dev: [docs/10-repo-structure-and-dev-guide.md](./docs/10-repo-structure-and-dev-guide.md).
@@ -221,7 +226,7 @@ Hướng dẫn chi tiết cho dev: [docs/10-repo-structure-and-dev-guide.md](./d
 | :-: | :-- | :-- |
 | 1 | `pkg/adaptersdk`, `simulators/shuttle`, `internal/adapters/asrs` (S7 DB999) + `simulators/asrs-plc` | **Xong** (đã test S7 thật + E2E đa hãng) |
 | 2 | Hạ tầng edge, safety supervisor, REST (`/devices`, `/events`), Ops Console 2D (PixiJS) | **Xong** |
-| 3 | Spatial Engine (`map_db` PostgreSQL, Affine $3\times3$, SafeArea, `.map` import) + Map Studio 2D (PixiJS) | **Xong** |
+| 3 | Spatial Engine bản đồ 3 tầng (`SiteMap` → `WarehouseMap` → `DeviceLayer`, Affine 6-DOF, `map_db` PostgreSQL, OpenAPI 3) + Map Studio 2D | **Xong** |
 | 4 | Traffic Engine (SIPP, Unloop, Handover) | Thiết kế |
 | 5 | Temporal + CEL | Thiết kế |
 | 6 | Replay, RBAC, WMS tùy chọn, pilot xưởng | Thiết kế |
@@ -242,5 +247,7 @@ Hướng dẫn chi tiết cho dev: [docs/10-repo-structure-and-dev-guide.md](./d
 | 08 | [Điều phối & WBS](./docs/08-phased-wbs-and-execution-plan.md) | Cơ chế điều phối Megvii, WBS 38 tuần |
 | 09 | [Kiến trúc hợp nhất đa hãng](./docs/09-smart-factory-unified-architecture.md) | Phản biện sơ đồ, `.env` chuẩn, 6 bước |
 | 10 | [Cấu trúc repo & hướng dẫn dev](./docs/10-repo-structure-and-dev-guide.md) | Thư mục, cách chạy, quy ước thêm phần mới |
+| 11 | [Bản đồ không gian 3 tầng & hợp đồng WMS](./docs/11-three-tier-spatial-map-and-wms-contract.md) | Mô hình 3 tầng, Affine 6-DOF, khóa vùng, quy trình publish |
+| 12 | [API nhiệm vụ WMS & đồng bộ tồn kho](./docs/12-wms-task-and-inventory-sync-api.md) | Hợp đồng REST/MQTT giữa WMS và Platform (để triển khai sau) |
 
 > Các tài liệu `02`–`04` mô tả thiết kế đích; code hiện tại là tập con của chúng (topic dùng `factory/v1/...` của tài liệu 09/10).

@@ -1,5 +1,5 @@
-// Package spatial manages multi-floor 2D/3D factory maps, vendor-to-world
-// Affine coordinate transforms, SafeArea containment, and map versioning.
+// Package spatial manages 3-tier factory maps (SiteMap, WarehouseMap, DeviceLayer),
+// per-floor lossless 6-DOF Affine coordinate transforms, and map versioning.
 package spatial
 
 import (
@@ -109,108 +109,6 @@ func (m Matrix2D) Invert() (Matrix2D, error) {
 		D:  invD,
 		TY: -(invC*m.TX + invD*m.TY),
 	}, nil
-}
-
-// FitAffine solves the unique 2D affine transform mapping 3 non-collinear
-// (local -> world) landmark pairs for multi-vendor floor calibration.
-func FitAffine(pairs [3][2]Point2D) (Matrix2D, error) {
-	l0, l1, l2 := pairs[0][0], pairs[1][0], pairs[2][0]
-	w0, w1, w2 := pairs[0][1], pairs[1][1], pairs[2][1]
-
-	// Solve linear system M * [l0, l1, l2; 1, 1, 1] = [w0, w1, w2].
-	det := l0.X*(l1.Y-l2.Y) - l0.Y*(l1.X-l2.X) + (l1.X*l2.Y - l2.X*l1.Y)
-	if math.Abs(det) < 1e-9 {
-		return Matrix2D{}, fmt.Errorf("%w: calibration points are collinear", ErrSingularMatrix)
-	}
-	solveRow := func(v0, v1, v2 float64) (a, b, t float64) {
-		da := v0*(l1.Y-l2.Y) - l0.Y*(v1-v2) + (v1*l2.Y - v2*l1.Y)
-		db := l0.X*(v1-v2) - v0*(l1.X-l2.X) + (l1.X*v2 - l2.X*v1)
-		dt := l0.X*(l1.Y*v2-l2.Y*v1) - l0.Y*(l1.X*v2-l2.X*v1) + v0*(l1.X*l2.Y-l2.X*l1.Y)
-		return da / det, db / det, dt / det
-	}
-	a, b, tx := solveRow(w0.X, w1.X, w2.X)
-	c, d, ty := solveRow(w0.Y, w1.Y, w2.Y)
-	m := Matrix2D{A: a, B: b, TX: tx, C: c, D: d, TY: ty}
-	if math.Abs(m.Det()) < 1e-9 {
-		return Matrix2D{}, fmt.Errorf("%w: world calibration points are collinear", ErrSingularMatrix)
-	}
-	return m, nil
-}
-
-// Frame maps one vendor or device local frame into the Factory World Frame.
-// Transform order: Scale(ScaleX, ScaleY) -> Rotate(RotDeg CCW) -> Translate(TXMM, TYMM, TZMM).
-type Frame struct {
-	ID          string  `json:"id"`
-	DeviceClass string  `json:"deviceClass"`
-	TXMM        float64 `json:"txMm"`
-	TYMM        float64 `json:"tyMm"`
-	TZMM        float64 `json:"tzMm"`
-	RotDeg      float64 `json:"rotDeg"`
-	ScaleX      float64 `json:"scaleX"`
-	ScaleY      float64 `json:"scaleY"`
-}
-
-// Normalized returns a copy with zero scales defaulted to 1.
-func (f Frame) Normalized() Frame {
-	if f.ScaleX == 0 {
-		f.ScaleX = 1
-	}
-	if f.ScaleY == 0 {
-		f.ScaleY = 1
-	}
-	return f
-}
-
-// Matrix builds the 2D affine matrix from f (rejecting degenerate scales).
-func (f Frame) Matrix() (Matrix2D, error) {
-	sx, sy := f.ScaleX, f.ScaleY
-	if sx == 0 {
-		sx = 1
-	}
-	if sy == 0 {
-		sy = 1
-	}
-	if math.IsNaN(sx) || math.IsNaN(sy) || math.IsNaN(f.RotDeg) || math.IsNaN(f.TXMM) || math.IsNaN(f.TYMM) {
-		return Matrix2D{}, fmt.Errorf("%w: NaN parameter in frame %q", ErrSingularMatrix, f.ID)
-	}
-	rad := f.RotDeg * math.Pi / 180.0
-	cos, sin := math.Cos(rad), math.Sin(rad)
-	m := Matrix2D{
-		A:  cos * sx,
-		B:  -sin * sy,
-		TX: f.TXMM,
-		C:  sin * sx,
-		D:  cos * sy,
-		TY: f.TYMM,
-	}
-	if math.Abs(m.Det()) < 1e-9 {
-		return Matrix2D{}, fmt.Errorf("%w: frame %q has zero determinant", ErrSingularMatrix, f.ID)
-	}
-	return m, nil
-}
-
-// LocalToWorld maps a device-local 3D point (mm) into the Factory World Frame.
-func (f Frame) LocalToWorld(p Point3D) (Point3D, error) {
-	m, err := f.Matrix()
-	if err != nil {
-		return Point3D{}, err
-	}
-	w := m.Apply(Point2D{X: p.X, Y: p.Y})
-	return Point3D{X: w.X, Y: w.Y, Z: p.Z + f.TZMM}, nil
-}
-
-// WorldToLocal maps a Factory World Frame point (mm) back into device-local coordinates.
-func (f Frame) WorldToLocal(p Point3D) (Point3D, error) {
-	m, err := f.Matrix()
-	if err != nil {
-		return Point3D{}, err
-	}
-	inv, err := m.Invert()
-	if err != nil {
-		return Point3D{}, err
-	}
-	l := inv.Apply(Point2D{X: p.X, Y: p.Y})
-	return Point3D{X: l.X, Y: l.Y, Z: p.Z - f.TZMM}, nil
 }
 
 // PointInPolygon checks whether pt lies inside or on the boundary of poly (ray casting).

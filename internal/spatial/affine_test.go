@@ -8,57 +8,51 @@ import (
 
 func almostEq(a, b float64) bool { return math.Abs(a-b) < 1e-6 }
 
-func TestFrameLocalWorldRoundTrip(t *testing.T) {
-	frames := []Frame{
-		{ID: "asrs", DeviceClass: "asrs", TXMM: -3000, TYMM: 500, TZMM: 200, RotDeg: 0, ScaleX: 1, ScaleY: 1},
-		{ID: "rot90", DeviceClass: "amr", TXMM: 1000, TYMM: 2000, TZMM: 0, RotDeg: 90, ScaleX: 1, ScaleY: 1},
-		{ID: "flip", DeviceClass: "shuttle", TXMM: 500, TYMM: -500, TZMM: 1000, RotDeg: 45, ScaleX: -1, ScaleY: 2},
+func TestLayerFrameLocalFloorRoundTrip(t *testing.T) {
+	frames := []LayerFrame{
+		{FloorID: "F1", CalibrationMode: CalibrationManualRigid, Matrix: RigidMatrix(-3000, 500, 0), TZMM: 200},
+		{FloorID: "F1", CalibrationMode: CalibrationManualRigid, Matrix: RigidMatrix(1000, 2000, 90), TZMM: 0},
+		{FloorID: "F2", CalibrationMode: CalibrationManualRigid, Matrix: Matrix2D{A: -0.95, B: 0.12, TX: 500, C: 0.08, D: 1.8, TY: -500}, TZMM: 1000},
 	}
 	pt := Point3D{X: 1200, Y: 3400, Z: 800}
-	for _, f := range frames {
-		w, err := f.LocalToWorld(pt)
+	for i, f := range frames {
+		w, err := f.LocalToFloor(pt)
 		if err != nil {
-			t.Fatalf("%s LocalToWorld: %v", f.ID, err)
+			t.Fatalf("frame[%d] LocalToFloor: %v", i, err)
 		}
-		back, err := f.WorldToLocal(w)
+		back, err := f.FloorToLocal(w)
 		if err != nil {
-			t.Fatalf("%s WorldToLocal: %v", f.ID, err)
+			t.Fatalf("frame[%d] FloorToLocal: %v", i, err)
 		}
 		if !almostEq(back.X, pt.X) || !almostEq(back.Y, pt.Y) || !almostEq(back.Z, pt.Z) {
-			t.Fatalf("%s round-trip got %+v want %+v", f.ID, back, pt)
+			t.Fatalf("frame[%d] round-trip got %+v want %+v", i, back, pt)
 		}
 	}
 
 	// Verify exact 90 deg CCW rotation: (100, 0) -> (0, 100) + translation (1000, 2000).
-	w, _ := frames[1].LocalToWorld(Point3D{X: 100, Y: 0, Z: 0})
+	w, _ := frames[1].LocalToFloor(Point3D{X: 100, Y: 0, Z: 0})
 	if !almostEq(w.X, 1000) || !almostEq(w.Y, 2100) {
 		t.Fatalf("rot90 got %+v, want (1000, 2100)", w)
 	}
 }
 
-func TestFitAffineAndCollinearReject(t *testing.T) {
-	// Ground truth: 90 deg rotation + translate (500, -300).
-	trueFrame := Frame{ID: "t", TXMM: 500, TYMM: -300, RotDeg: 90, ScaleX: 1, ScaleY: 1}
-	locals := [3]Point2D{{0, 0}, {1000, 0}, {0, 2000}}
-	var pairs [3][2]Point2D
-	for i, l := range locals {
-		w, _ := trueFrame.LocalToWorld(Point3D{X: l.X, Y: l.Y})
-		pairs[i] = [2]Point2D{l, {X: w.X, Y: w.Y}}
-	}
-	m, err := FitAffine(pairs)
-	if err != nil {
-		t.Fatalf("FitAffine: %v", err)
-	}
-	got := m.Apply(Point2D{X: 300, Y: 400})
-	want, _ := trueFrame.LocalToWorld(Point3D{X: 300, Y: 400})
+func TestMatrixComposeAndInvert(t *testing.T) {
+	m1 := RigidMatrix(500, -300, 90)
+	m2 := Matrix2D{A: 1.05, B: 0.1, TX: 200, C: -0.05, D: 0.95, TY: 400}
+	comp := m1.Compose(m2)
+	pt := Point2D{X: 300, Y: 400}
+	got := comp.Apply(pt)
+	want := m1.Apply(m2.Apply(pt))
 	if !almostEq(got.X, want.X) || !almostEq(got.Y, want.Y) {
-		t.Fatalf("fitted apply got %+v want %+v", got, want)
+		t.Fatalf("Compose got %+v want %+v", got, want)
 	}
-
-	// Collinear points must return ErrSingularMatrix.
-	collinear := [3][2]Point2D{{{0, 0}, {0, 0}}, {{1, 1}, {2, 2}}, {{2, 2}, {4, 4}}}
-	if _, err := FitAffine(collinear); !errors.Is(err, ErrSingularMatrix) {
-		t.Fatalf("collinear err = %v, want ErrSingularMatrix", err)
+	inv, err := comp.Invert()
+	if err != nil {
+		t.Fatalf("Invert: %v", err)
+	}
+	back := inv.Apply(got)
+	if !almostEq(back.X, pt.X) || !almostEq(back.Y, pt.Y) {
+		t.Fatalf("Invert round-trip got %+v want %+v", back, pt)
 	}
 }
 
@@ -112,7 +106,7 @@ func TestFitAffineLSPreservesShearAndRequiresFourPoints(t *testing.T) {
 		t.Fatalf("expected ~0 residual on exact points, got rms=%v max=%v", res.RMSErrorMM, res.MaxErrorMM)
 	}
 
-	// Inject 120 mm measurement error on point 4 -> residual caught and LayerFrame rejects Publish (> 50 mm).
+	// Inject 120 mm measurement error on point 4 -> residual caught and LayerFrame rejects Publish (> 20 mm).
 	noisy := append([]ControlPoint(nil), pts...)
 	noisy[3].World.X += 120
 	noisyRes, err := FitAffineLS(noisy)
