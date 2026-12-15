@@ -18,6 +18,7 @@ type Config struct {
 	MQTTURL     string
 	MQTTUser    string
 	MQTTPass    string
+	DatabaseURL string
 	HTTPAddr    string
 	LogLevel    string
 
@@ -47,6 +48,7 @@ func Load() (Config, error) {
 		MQTTURL:     get("MQTT_URL", "tcp://localhost:1883"),
 		MQTTUser:    os.Getenv("MQTT_USERNAME"),
 		MQTTPass:    os.Getenv("MQTT_PASSWORD"),
+		DatabaseURL: os.Getenv("DATABASE_URL"),
 		HTTPAddr:    get("HTTP_ADDR", ":8080"),
 		LogLevel:    get("LOG_LEVEL", "info"),
 		PLCHost:     get("PLC_HOST", "127.0.0.1"),

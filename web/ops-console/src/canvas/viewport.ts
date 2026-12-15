@@ -1,4 +1,6 @@
 import type { Device } from '../types/canonical';
+import type { AffineFrame } from '../types/spatial';
+import { applyAffine, selectFrame } from './affine';
 
 export interface Camera {
   /** World X (mm) currently mapped to screen center */
@@ -72,15 +74,24 @@ export function zoomAt(
   };
 }
 
-/** Returns the display world coordinates (mm) for a device on the 2D floor. */
-export function deviceWorldPosition(device: Device): { x: number; y: number; z: number } {
-  const x = device.telemetry?.xMm ?? 0;
-  const y = device.telemetry?.yMm ?? 0;
-  const z = device.telemetry?.zMm ?? 0;
-  if (device.ref.class === 'asrs') {
-    return { x: x + ASRS_VISUAL_OFFSET_X_MM, y, z };
+/** Returns the Factory World coordinates (mm) for a device using map Affine frames when available. */
+export function deviceWorldPosition(
+  device: Device,
+  frames?: AffineFrame[],
+): { x: number; y: number; z: number } {
+  const local = {
+    x: device.telemetry?.xMm ?? 0,
+    y: device.telemetry?.yMm ?? 0,
+    z: device.telemetry?.zMm ?? 0,
+  };
+  const frame = selectFrame(frames, device.ref.class, device.ref.id);
+  if (frame) {
+    return applyAffine(frame, local);
   }
-  return { x, y, z };
+  if (device.ref.class === 'asrs') {
+    return { x: local.x + ASRS_VISUAL_OFFSET_X_MM, y: local.y, z: local.z };
+  }
+  return local;
 }
 
 export function snapMM(v: number, step = 100): number {

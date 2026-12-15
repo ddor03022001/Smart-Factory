@@ -1,0 +1,15 @@
+{
+  "go.toolsEnvVars": {
+    "GOMODCACHE": "${workspaceFolder}/.cache/go-mod",
+    "GOCACHE": "${workspaceFolder}/.cache/go-build",
+    "GOPATH": "${workspaceFolder}/.cache/gopath"
+  },
+  "gopls": {
+    "directoryFilters": [
+      "-.cache",
+      "-.data",
+      "-web",
+      "-simulators/asrs-plc"
+    ]
+  }
+}

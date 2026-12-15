@@ -93,6 +93,20 @@ services:
     depends_on: { emqx: { condition: service_healthy } }
     environment: *app-env
 
+  spatial-engine:
+    <<: *restart
+    profiles: [apps]
+    build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: spatial-engine } }
+    depends_on: { postgres: { condition: service_healthy } }
+    environment:
+      SITE_ID: ${SITE_ID:-SITE01}
+      ZONE_ID: ${ZONE_ID:-ZONE_A}
+      HTTP_ADDR: ":8081"
+      DATABASE_URL: postgres://sfp:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}@postgres:5432/sfp?sslmode=disable
+      AUTO_SEED_MAP: "true"
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    ports: ["8081:8081"]
+
   shuttle-sim-1:
     <<: *restart
     profiles: [apps]
@@ -139,5 +153,5 @@ services:
     <<: *restart
     profiles: [apps]
     build: { context: ../web/ops-console, dockerfile: Dockerfile }
-    depends_on: [core-api]
+    depends_on: [core-api, spatial-engine]
     ports: ["3000:80"]

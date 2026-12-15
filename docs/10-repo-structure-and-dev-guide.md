@@ -4,12 +4,13 @@ Một Go module duy nhất (`smartfactory`, Go ≥ 1.23). Chỉ tạo thư mục
 
 ```text
 cmd/                         # 1 thư mục = 1 binary = 1 image Docker
-  core-api/                  # REST API + registry
+  core-api/                  # REST API + registry (:8080)
   safety-supervisor/         # E-Stop fast path
+  spatial-engine/            # Spatial Engine: PostgreSQL map_db + Affine + SafeArea (:8081)
   adapter-virtual-shuttle/   # shuttle ảo (mẫu cho adapter xe tự hành)
   adapter-asrs-gantry/       # adapter Siemens S7 DB999 (AS/RS Gantry Crane)
 internal/                    # code riêng của platform (không import từ ngoài)
-  api/  registry/  safety/   # lõi platform (sau này thêm spatial/, traffic/, workflow/)
+  api/  registry/  safety/  spatial/  # lõi platform (sau này thêm traffic/, workflow/)
   platform/{config,health}/  # hạ tầng chung
   adapters/                  # tách riêng từng thiết bị / hãng (1 thư mục = 1 driver)
     asrs/                    # driver + codec DB999 cho AS/RS Gantry S7

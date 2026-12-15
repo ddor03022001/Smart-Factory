@@ -15,9 +15,10 @@ flowchart TB
     end
 
     subgraph Core["Edge Core - Go, chay offline duoc tai xuong"]
-        API["core-api - REST + registry"]
+        API["core-api - REST + registry (:8080)"]
         Safe["safety-supervisor - E-Stop fast path"]
-        Later["Spatial / Traffic / Workflow (Buoc 3-5, chua co code)"]
+        Spatial["spatial-engine - Map DB + Affine + SafeArea (:8081)"]
+        Later["Traffic / Workflow (Buoc 4-5, chua co code)"]
     end
 
     subgraph Bus["Canonical Event Bus"]
@@ -43,6 +44,7 @@ flowchart TB
     end
 
     Ops --> API
+    Ops --> Spatial
     API <--> MQTT
     Safe <--> MQTT
     Later <--> MQTT
@@ -51,7 +53,7 @@ flowchart TB
     MQTT <--> Vda
     Gantry --> Plc
     Vda --> Veh
-    Later -.-> PG
+    Spatial --> PG
     Later -.-> RD
     Later -.-> NATS
     API -.-> MIN
@@ -110,8 +112,9 @@ Mọi code mới — do người hay AI sinh — **phải đặt đúng vị tr�
 
 ```text
 cmd/                             # Entry point (1 thư mục = 1 binary = 1 container)
-  core-api/                      # REST API + device registry
+  core-api/                      # REST API + device registry (:8080)
   safety-supervisor/             # Giám sát an toàn & E-Stop fast path
+  spatial-engine/                # Bản đồ đa tầng PostgreSQL + Affine + SafeArea (:8081)
   adapter-asrs-gantry/           # Adapter thiết bị 1: AS/RS Gantry PLC S7 (DB999)
   adapter-virtual-shuttle/       # Adapter thiết bị 2: Shuttle ảo
   # Thêm hãng mới: cmd/adapter-<hãng-hoặc-thiết-bị>/
@@ -122,7 +125,7 @@ pkg/                             # Thư viện nền dùng chung — THUẦN gia
   adaptersdk/                    # THUẦN SDK (chỉ adapter.go + runner.go, CẤM nhét driver/simulator)
 
 internal/                        # Code nội bộ platform (không import từ repo ngoài)
-  api/  registry/  safety/       # Lõi điều phối (sau thêm spatial/, traffic/, workflow/)
+  api/  registry/  safety/  spatial/ # Lõi điều phối (sau thêm traffic/, workflow/)
   platform/{config,health}/      # Hạ tầng dùng chung (env config, /healthz)
   adapters/                      # DRIVER THIẾT BỊ THẬT — 1 thư mục = 1 hãng/thiết bị
     asrs/                        # Driver Siemens S7 DB999 cho AS/RS Gantry
@@ -218,7 +221,7 @@ Hướng dẫn chi tiết cho dev: [docs/10-repo-structure-and-dev-guide.md](./d
 | :-: | :-- | :-- |
 | 1 | `pkg/adaptersdk`, `simulators/shuttle`, `internal/adapters/asrs` (S7 DB999) + `simulators/asrs-plc` | **Xong** (đã test S7 thật + E2E đa hãng) |
 | 2 | Hạ tầng edge, safety supervisor, REST (`/devices`, `/events`), Ops Console 2D (PixiJS) | **Xong** |
-| 3 | Spatial Engine (Affine) + Map Studio PixiJS | Thiết kế |
+| 3 | Spatial Engine (`map_db` PostgreSQL, Affine $3\times3$, SafeArea, `.map` import) + Map Studio 2D (PixiJS) | **Xong** |
 | 4 | Traffic Engine (SIPP, Unloop, Handover) | Thiết kế |
 | 5 | Temporal + CEL | Thiết kế |
 | 6 | Replay, RBAC, WMS tùy chọn, pilot xưởng | Thiết kế |
