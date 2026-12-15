@@ -117,11 +117,11 @@ services:
     image: swaggerapi/swagger-ui:v5.20.7
     ports: ["8082:8080"]
     environment:
-      SWAGGER_JSON: /usr/share/nginx/html/spatial-engine.yaml
+      SWAGGER_JSON: /spec/spatial-engine.yaml
       VALIDATOR_URL: "none"
       DISPLAY_REQUEST_DURATION: "true"
     volumes:
-      - ../api/openapi/spatial-engine.yaml:/usr/share/nginx/html/spatial-engine.yaml:ro
+      - ../api/openapi/spatial-engine.yaml:/spec/spatial-engine.yaml:ro
 
   shuttle-sim-1:
     <<: *restart
