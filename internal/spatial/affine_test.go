@@ -81,3 +81,65 @@ func TestPointInPolygon(t *testing.T) {
 		t.Error("exterior point falsely reported inside")
 	}
 }
+
+func TestFitAffineLSPreservesShearAndRequiresFourPoints(t *testing.T) {
+	// Fewer than 4 points must be rejected.
+	three := []ControlPoint{
+		{Local: Point2D{0, 0}, World: Point2D{0, 0}},
+		{Local: Point2D{1000, 0}, World: Point2D{1000, 0}},
+		{Local: Point2D{0, 1000}, World: Point2D{0, 1000}},
+	}
+	if _, err := FitAffineLS(three); !errors.Is(err, ErrInsufficientPoints) {
+		t.Fatalf("3 points err = %v, want ErrInsufficientPoints", err)
+	}
+
+	// True 6-DOF affine with shear (B = 0.15) + non-uniform scale + translation.
+	trueM := Matrix2D{A: 1.02, B: 0.15, TX: 1200, C: -0.05, D: 0.98, TY: -400}
+	locals := []Point2D{{0, 0}, {2000, 0}, {0, 3000}, {2000, 3000}}
+	pts := make([]ControlPoint, len(locals))
+	for i, l := range locals {
+		pts[i] = ControlPoint{Local: l, World: trueM.Apply(l)}
+	}
+	res, err := FitAffineLS(pts)
+	if err != nil {
+		t.Fatalf("FitAffineLS: %v", err)
+	}
+	if !almostEq(res.Matrix.A, trueM.A) || !almostEq(res.Matrix.B, trueM.B) || !almostEq(res.Matrix.TX, trueM.TX) ||
+		!almostEq(res.Matrix.C, trueM.C) || !almostEq(res.Matrix.D, trueM.D) || !almostEq(res.Matrix.TY, trueM.TY) {
+		t.Fatalf("fitted matrix = %+v, want %+v", res.Matrix, trueM)
+	}
+	if res.MaxErrorMM > 1e-6 || res.RMSErrorMM > 1e-6 {
+		t.Fatalf("expected ~0 residual on exact points, got rms=%v max=%v", res.RMSErrorMM, res.MaxErrorMM)
+	}
+
+	// Inject 120 mm measurement error on point 4 -> residual caught and LayerFrame rejects Publish (> 50 mm).
+	noisy := append([]ControlPoint(nil), pts...)
+	noisy[3].World.X += 120
+	noisyRes, err := FitAffineLS(noisy)
+	if err != nil {
+		t.Fatalf("noisy FitAffineLS: %v", err)
+	}
+	if noisyRes.MaxErrorMM < 20 || noisyRes.RMSErrorMM <= 0 {
+		t.Fatalf("expected non-trivial residual on noisy point, got %+v", noisyRes)
+	}
+	badFrame := LayerFrame{
+		FloorID: "F1", CalibrationMode: CalibrationCalibrated,
+		Matrix: noisyRes.Matrix, ControlPoints: noisy,
+		RMSErrorMM: noisyRes.RMSErrorMM, MaxErrorMM: noisyRes.MaxErrorMM,
+		MaxAllowedErrorMM: 20,
+	}
+	if err := badFrame.Validate(); !errors.Is(err, ErrAffineErrorTooHigh) {
+		t.Fatalf("expected ErrAffineErrorTooHigh, got %v", err)
+	}
+
+	// 4 collinear points must fail with ErrSingularMatrix.
+	collinear := []ControlPoint{
+		{Local: Point2D{0, 0}, World: Point2D{0, 0}},
+		{Local: Point2D{100, 100}, World: Point2D{100, 100}},
+		{Local: Point2D{200, 200}, World: Point2D{200, 200}},
+		{Local: Point2D{300, 300}, World: Point2D{300, 300}},
+	}
+	if _, err := FitAffineLS(collinear); !errors.Is(err, ErrSingularMatrix) {
+		t.Fatalf("collinear 4 pts err = %v, want ErrSingularMatrix", err)
+	}
+}
