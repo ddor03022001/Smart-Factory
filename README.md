@@ -134,6 +134,7 @@ internal/                        # Code nội bộ platform (không import từ 
 simulators/                      # TOÀN BỘ THIẾT BỊ ẢO — 1 thư mục = 1 thiết bị giả lập
   shuttle/                       # Xe Shuttle ảo (Goroutine, cùng go.mod)
   asrs-plc/                      # Tủ PLC Siemens S7 DB999 ảo (go.mod riêng, Web :8090, S7 :1102)
+  seer-amr/                      # Robot AMR SEER/RBK ảo (go.mod riêng, TCP 19204–19210, Web 2D :18080)
   # Thêm thiết bị ảo: simulators/<tên-thiết-bị>/
 
 web/                             # GIAO DIỆN WEB — tách riêng hoàn toàn khỏi mã Go

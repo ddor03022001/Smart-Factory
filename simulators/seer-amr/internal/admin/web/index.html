@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Virtual AMR — 2D Simulator & Fault Console</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot" id="ws-dot"></span>
+      <strong id="robot-title">Virtual AMR</strong>
+      <span class="badge" id="status-badge">IDLE</span>
+      <span class="badge muted" id="map-badge">Map: —</span>
+    </div>
+    <div class="ports-bar" id="ports-bar"></div>
+    <div class="top-actions">
+      <label class="inline-ctrl">Tốc độ mô phỏng
+        <select id="time-scale">
+          <option value="0.5">0.5x</option>
+          <option value="1" selected>1x</option>
+          <option value="2">2x</option>
+          <option value="5">5x</option>
+          <option value="10">10x</option>
+        </select>
+      </label>
+      <button id="btn-fit" class="btn secondary">Căn giữa map</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="canvas-pane">
+      <canvas id="map-canvas"></canvas>
+      <div class="canvas-toolbar">
+        <button class="tool-btn active" data-tool="obstacle" title="Click trên bản đồ để đặt vật cản ảo (Click lên vật cản để xóa)">+ Đặt/Xóa vật cản</button>
+        <button class="tool-btn" data-tool="teleport" title="Click bất kỳ vị trí nào để đặt robot tới đó">Dịch chuyển (Teleport)</button>
+        <button class="tool-btn" data-tool="pan" title="Kéo chuột để di chuyển bản đồ">Di chuyển map (Pan)</button>
+        <button id="btn-clear-obs" class="btn danger small">Xóa hết vật cản</button>
+        <label class="chk"><input type="checkbox" id="chk-lidar" checked /> Tia LiDAR</label>
+      </div>
+      <div class="coord-hud" id="coord-hud">X: 0.00m | Y: 0.00m | Angle: 0.0°</div>
+    </section>
+
+    <aside class="sidebar">
+      <div class="card">
+        <h3>Telemetry Realtime</h3>
+        <div class="kv-grid">
+          <div><span>Trạm hiện tại</span><strong id="t-cur-station">—</strong></div>
+          <div><span>Trạm gần nhất</span><strong id="t-last-station">—</strong></div>
+          <div><span>Đích / Task</span><strong id="t-target">—</strong></div>
+          <div><span>Vận tốc</span><strong id="t-speed">0.00 m/s</strong></div>
+          <div><span>Pin</span><strong id="t-battery">85%</strong></div>
+          <div><span>Quãng đường</span><strong id="t-odo">0.0 m</strong></div>
+          <div><span>Motor L/R</span><strong id="t-motors">ON / ON</strong></div>
+          <div><span>SLAM UDP</span><strong id="t-slam">OFF</strong></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Điều hướng & Bản đồ</h3>
+        <div class="row">
+          <select id="sel-map"></select>
+          <button id="btn-switch-map" class="btn secondary">Đổi map</button>
+        </div>
+        <div class="row">
+          <select id="sel-station"></select>
+          <button id="btn-nav-go" class="btn primary">Chạy tới</button>
+          <button id="btn-nav-tp" class="btn secondary">Teleport</button>
+        </div>
+        <div class="row">
+          <button id="btn-nav-pause" class="btn warn">Pause</button>
+          <button id="btn-nav-resume" class="btn ok">Resume</button>
+          <button id="btn-nav-cancel" class="btn danger">Cancel</button>
+          <button id="btn-nav-stop" class="btn danger">Stop</button>
+        </div>
+        <div class="jog-grid">
+          <button class="btn secondary" data-jog="0,0,0.6">↺</button>
+          <button class="btn secondary" data-jog="0.5,0,0">↑</button>
+          <button class="btn secondary" data-jog="0,0,-0.6">↻</button>
+          <button class="btn secondary" data-jog="-0.4,0,0">↓</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Tiêm lỗi (Fault Injection)</h3>
+        <div class="toggle-grid">
+          <button id="btn-hard-emc" class="btn toggle">Hard E-Stop: OFF</button>
+          <button id="btn-soft-emc" class="btn toggle">Soft E-Stop: OFF</button>
+          <button id="btn-manual-blk" class="btn toggle">Manual Block: OFF</button>
+          <button id="btn-motor-toggle" class="btn toggle">Motors: ON</button>
+        </div>
+        <div class="row">
+          <button id="btn-inj-err" class="btn warn">+ Error (52900)</button>
+          <button id="btn-inj-fatal" class="btn danger">+ Fatal (50001)</button>
+          <button id="btn-clr-alarm" class="btn secondary">Xóa Alarm</button>
+        </div>
+        <div class="row">
+          <label class="slider-lbl">Pin: <span id="lbl-bat">85%</span>
+            <input type="range" id="rng-bat" min="0" max="100" value="85" />
+          </label>
+          <button id="btn-charge" class="btn toggle small">Sạc: OFF</button>
+        </div>
+        <div class="row">
+          <label class="slider-lbl">Độ trễ mạng: <span id="lbl-lat">0 ms</span>
+            <input type="range" id="rng-lat" min="0" max="1500" step="50" value="0" />
+          </label>
+          <button id="btn-drop-tcp" class="btn danger small">Ngắt TCP</button>
+        </div>
+        <div class="row">
+          <button id="btn-slam-toggle" class="btn secondary">Bật SLAM UDP</button>
+        </div>
+      </div>
+
+      <div class="card logs-card">
+        <h3>TCP Command Log</h3>
+        <div id="cmd-logs" class="cmd-logs"></div>
+      </div>
+    </aside>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

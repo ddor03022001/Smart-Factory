@@ -147,6 +147,36 @@ services:
     build: { context: ../simulators/asrs-plc, dockerfile: Dockerfile }
     ports: ["1102:1102", "8090:8090"]
 
+  amr-sim-seer:
+    <<: *restart
+    profiles: [apps]
+    build: { context: ../simulators/seer-amr, dockerfile: Dockerfile }
+    environment:
+      ROBOT_ID: VAMR-001
+      ROBOT_MODEL: AMR Seer SRC880 Virtual
+      VEHICLE_ID: VAMR-001
+      ROBOT_IP: amr-sim-seer
+      MAPS_DIR: /app/maps
+      INITIAL_MAP: rd0202
+      INITIAL_STATION: LM1
+      INITIAL_BATTERY: "0.85"
+      AUTO_MOTOR_ENABLE: "true"
+      STATUS_PORT: "19204"
+      CONTROL_PORT: "19205"
+      NAVIGATION_PORT: "19206"
+      CONFIG_PORT: "19207"
+      OTHER_PORT: "19210"
+      SLAM_UDP_PORT: "19301"
+      ADMIN_PORT: "18080"
+      TIME_SCALE: "1.0"
+    ports:
+      - "19204:19204"
+      - "19205:19205"
+      - "19206:19206"
+      - "19207:19207"
+      - "19210:19210"
+      - "18080:18080"
+
   adapter-asrs-gantry:
     <<: *restart
     profiles: [apps]
