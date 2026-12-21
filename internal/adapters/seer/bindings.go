@@ -18,6 +18,8 @@ var (
 	ErrUnknownLocation = errors.New("seer: locationId not found in bindings")
 	// ErrInvalidBindings wraps malformed or empty bindings payloads.
 	ErrInvalidBindings = errors.New("seer: invalid bindings")
+	// ErrBindingsMismatch is returned when a bindings file's mapVersion or layerId mismatches config.
+	ErrBindingsMismatch = errors.New("seer: bindings mapVersion or layerId mismatch")
 	// ErrLoadedFromCache indicates the primary source failed and the last-known-good cache was loaded.
 	ErrLoadedFromCache = errors.New("seer: primary bindings unavailable, loaded last-known-good cache")
 )
@@ -35,13 +37,24 @@ type BindingEntry struct {
 	VendorStationID string `json:"vendorStationId"`
 }
 
+// BindingsDocument is the canonical versioned local bindings file format.
+type BindingsDocument struct {
+	MapVersion int               `json:"mapVersion"`
+	LayerID    string            `json:"layerId"`
+	Bindings   map[string]string `json:"bindings"`
+}
+
 // BindingsStore keeps the last-known-good locationId <-> vendorStationId mapping
 // loaded from local JSON/file sources (never calling spatial-engine over the network).
 type BindingsStore struct {
-	sourcePath string
-	cachePath  string
+	sourcePath         string
+	cachePath          string
+	expectedLayerID    string
+	expectedMapVersion int
 
 	mu           sync.RWMutex
+	mapVersion   int
+	layerID      string
 	locToStation map[string]string
 	stationToLoc map[string]string
 }
@@ -57,6 +70,16 @@ func NewBindingsStore(sourcePath, cachePath string) *BindingsStore {
 	}
 }
 
+// NewVersionedBindingsStore creates a BindingsStore that enforces expectedLayerID and expectedMapVersion.
+func NewVersionedBindingsStore(sourcePath, cachePath, expectedLayerID string, expectedMapVersion int) *BindingsStore {
+	return &BindingsStore{
+		sourcePath:         sourcePath,
+		cachePath:          cachePath,
+		expectedLayerID:    strings.TrimSpace(expectedLayerID),
+		expectedMapVersion: expectedMapVersion,
+	}
+}
+
 // NewStaticBindings builds an in-memory BindingsStore from an explicit map.
 func NewStaticBindings(m map[string]string) (*BindingsStore, error) {
 	bs := &BindingsStore{}
@@ -66,79 +89,143 @@ func NewStaticBindings(m map[string]string) (*BindingsStore, error) {
 	return bs, nil
 }
 
-// ParseBindingsJSON parses any of three local JSON formats:
-//  1. {"LOC-01": "LM1", ...}
-//  2. [{"locationId": "LOC-01", "vendorStationId": "LM1"}, ...]
-//  3. {"bindings": [{"locationId": "LOC-01", "vendorStationId": "LM1"}, ...]}
-func ParseBindingsJSON(raw []byte) (map[string]string, error) {
+// ParseBindingsDocument parses a local JSON bindings payload along with optional
+// mapVersion and layerId metadata. Supported formats:
+//  1. {"mapVersion": 1, "layerId": "layer-amr", "bindings": [{"locationId":"...","vendorStationId":"..."}]}
+//  2. {"mapVersion": 1, "layerId": "layer-amr", "bindings": {"LOC-01": "LM1"}}
+//  3. [{"locationId": "LOC-01", "vendorStationId": "LM1"}]
+//  4. {"LOC-01": "LM1"}
+func ParseBindingsDocument(raw []byte) (BindingsDocument, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
-		return nil, fmt.Errorf("%w: empty payload", ErrInvalidBindings)
+		return BindingsDocument{}, fmt.Errorf("%w: empty payload", ErrInvalidBindings)
 	}
-	out := map[string]string{}
-
 	switch trimmed[0] {
 	case '[':
-		var entries []BindingEntry
-		if err := json.Unmarshal(trimmed, &entries); err != nil {
-			return nil, fmt.Errorf("%w: decode array: %v", ErrInvalidBindings, err)
+		m, err := parseBindingArray(trimmed)
+		if err != nil {
+			return BindingsDocument{}, err
 		}
-		for _, e := range entries {
-			loc := strings.TrimSpace(e.LocationID)
-			st := strings.TrimSpace(e.VendorStationID)
-			if loc == "" || st == "" {
-				continue
-			}
-			out[loc] = st
-		}
+		return BindingsDocument{Bindings: m}, nil
 	case '{':
-		// Check for {"bindings": [...]} wrapper first.
-		var wrapper struct {
-			Bindings json.RawMessage `json:"bindings"`
+		var env struct {
+			MapVersion int             `json:"mapVersion"`
+			LayerID    string          `json:"layerId"`
+			ID         string          `json:"id"`
+			Bindings   json.RawMessage `json:"bindings"`
 		}
-		if err := json.Unmarshal(trimmed, &wrapper); err == nil && len(bytes.TrimSpace(wrapper.Bindings)) > 0 {
-			return ParseBindingsJSON(wrapper.Bindings)
-		}
-		var kv map[string]string
-		if err := json.Unmarshal(trimmed, &kv); err != nil {
-			return nil, fmt.Errorf("%w: decode object: %v", ErrInvalidBindings, err)
-		}
-		for k, v := range kv {
-			loc := strings.TrimSpace(k)
-			st := strings.TrimSpace(v)
-			if loc == "" || st == "" {
-				return nil, fmt.Errorf("%w: empty locationId or stationId", ErrInvalidBindings)
+		if err := json.Unmarshal(trimmed, &env); err == nil && len(bytes.TrimSpace(env.Bindings)) > 0 {
+			inner := bytes.TrimSpace(env.Bindings)
+			var m map[string]string
+			if inner[0] == '[' {
+				m, err = parseBindingArray(inner)
+			} else {
+				m, err = parseBindingKV(inner)
 			}
-			out[loc] = st
+			if err != nil {
+				return BindingsDocument{}, err
+			}
+			layerID := strings.TrimSpace(env.LayerID)
+			if layerID == "" {
+				layerID = strings.TrimSpace(env.ID)
+			}
+			return BindingsDocument{
+				MapVersion: env.MapVersion,
+				LayerID:    layerID,
+				Bindings:   m,
+			}, nil
 		}
+		m, err := parseBindingKV(trimmed)
+		if err != nil {
+			return BindingsDocument{}, err
+		}
+		return BindingsDocument{Bindings: m}, nil
 	default:
-		return nil, fmt.Errorf("%w: expected JSON object or array", ErrInvalidBindings)
+		return BindingsDocument{}, fmt.Errorf("%w: expected JSON object or array", ErrInvalidBindings)
 	}
+}
 
+func parseBindingArray(raw []byte) (map[string]string, error) {
+	var entries []BindingEntry
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		return nil, fmt.Errorf("%w: decode array: %v", ErrInvalidBindings, err)
+	}
+	out := make(map[string]string, len(entries))
+	for _, e := range entries {
+		loc := strings.TrimSpace(e.LocationID)
+		st := strings.TrimSpace(e.VendorStationID)
+		if loc == "" || st == "" {
+			continue
+		}
+		out[loc] = st
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("%w: bindings array is empty", ErrInvalidBindings)
+	}
+	return out, nil
+}
+
+func parseBindingKV(raw []byte) (map[string]string, error) {
+	var kv map[string]string
+	if err := json.Unmarshal(raw, &kv); err != nil {
+		return nil, fmt.Errorf("%w: decode object: %v", ErrInvalidBindings, err)
+	}
+	out := make(map[string]string, len(kv))
+	for k, v := range kv {
+		loc := strings.TrimSpace(k)
+		st := strings.TrimSpace(v)
+		if loc == "" || st == "" {
+			return nil, fmt.Errorf("%w: empty locationId or stationId", ErrInvalidBindings)
+		}
+		out[loc] = st
+	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("%w: bindings map is empty", ErrInvalidBindings)
 	}
 	return out, nil
 }
 
-// LoadJSON parses raw JSON, activates it, and persists it to cachePath if configured.
+// LoadJSON parses raw JSON, validates mapVersion/layerId against expected config,
+// activates the snapshot, and persists it atomically (with fsync) to cachePath if configured.
 // On error, any previously loaded snapshot remains untouched.
 func (b *BindingsStore) LoadJSON(raw []byte) error {
-	m, err := ParseBindingsJSON(raw)
+	doc, err := ParseBindingsDocument(raw)
 	if err != nil {
 		return err
 	}
-	return b.SetMap(m)
+	if err := b.validateMetadata(doc); err != nil {
+		return err
+	}
+	return b.applyDoc(doc, true)
 }
 
-// SetMap replaces the active bindings snapshot and updates cachePath if configured.
+func (b *BindingsStore) validateMetadata(doc BindingsDocument) error {
+	if b.expectedLayerID != "" && doc.LayerID != b.expectedLayerID {
+		return fmt.Errorf("%w: layerId=%q, expected %q", ErrBindingsMismatch, doc.LayerID, b.expectedLayerID)
+	}
+	if b.expectedMapVersion > 0 && doc.MapVersion != b.expectedMapVersion {
+		return fmt.Errorf("%w: mapVersion=%d, expected %d", ErrBindingsMismatch, doc.MapVersion, b.expectedMapVersion)
+	}
+	return nil
+}
+
+// SetMap replaces the active bindings snapshot (used by static test/inline configs).
 func (b *BindingsStore) SetMap(m map[string]string) error {
 	if len(m) == 0 {
 		return fmt.Errorf("%w: empty map", ErrInvalidBindings)
 	}
-	fwd := make(map[string]string, len(m))
-	rev := make(map[string]string, len(m))
-	for k, v := range m {
+	doc := BindingsDocument{
+		MapVersion: b.expectedMapVersion,
+		LayerID:    b.expectedLayerID,
+		Bindings:   m,
+	}
+	return b.applyDoc(doc, true)
+}
+
+func (b *BindingsStore) applyDoc(doc BindingsDocument, writeCache bool) error {
+	fwd := make(map[string]string, len(doc.Bindings))
+	rev := make(map[string]string, len(doc.Bindings))
+	for k, v := range doc.Bindings {
 		loc := strings.TrimSpace(k)
 		st := strings.TrimSpace(v)
 		if loc == "" || st == "" {
@@ -151,21 +238,28 @@ func (b *BindingsStore) SetMap(m map[string]string) error {
 	}
 
 	b.mu.Lock()
+	b.mapVersion = doc.MapVersion
+	b.layerID = doc.LayerID
 	b.locToStation = fwd
 	b.stationToLoc = rev
 	b.mu.Unlock()
 
-	if b.cachePath != "" {
-		if err := writeJSONAtomic(b.cachePath, fwd); err != nil {
+	if writeCache && b.cachePath != "" {
+		cacheDoc := BindingsDocument{
+			MapVersion: doc.MapVersion,
+			LayerID:    doc.LayerID,
+			Bindings:   fwd,
+		}
+		if err := writeJSONAtomicSync(b.cachePath, cacheDoc); err != nil {
 			return fmt.Errorf("seer: write bindings cache: %w", err)
 		}
 	}
 	return nil
 }
 
-// Reload reads sourcePath and updates the active snapshot. If reading or parsing fails,
-// the last-known-good snapshot in memory is kept intact. If memory is empty and cachePath
-// exists with valid data, the cached snapshot is loaded and ErrLoadedFromCache is returned.
+// Reload reads sourcePath and updates the active snapshot. If reading, parsing, or
+// mapVersion/layerId validation fails, the last-known-good snapshot in memory is kept intact.
+// If memory is empty and cachePath exists with valid matching data, cachePath is loaded.
 func (b *BindingsStore) Reload() error {
 	if b.sourcePath != "" {
 		raw, err := os.ReadFile(b.sourcePath)
@@ -183,7 +277,6 @@ func (b *BindingsStore) Reload() error {
 
 func (b *BindingsStore) fallbackCache(primaryErr error) error {
 	if b.Count() > 0 {
-		// Retain last-known-good in-memory snapshot.
 		return primaryErr
 	}
 	if b.cachePath == "" {
@@ -193,22 +286,16 @@ func (b *BindingsStore) fallbackCache(primaryErr error) error {
 	if err != nil {
 		return primaryErr
 	}
-	m, err := ParseBindingsJSON(raw)
+	doc, err := ParseBindingsDocument(raw)
 	if err != nil {
 		return primaryErr
 	}
-	fwd := make(map[string]string, len(m))
-	rev := make(map[string]string, len(m))
-	for loc, st := range m {
-		fwd[loc] = st
-		if _, exists := rev[st]; !exists {
-			rev[st] = loc
-		}
+	if err := b.validateMetadata(doc); err != nil {
+		return primaryErr
 	}
-	b.mu.Lock()
-	b.locToStation = fwd
-	b.stationToLoc = rev
-	b.mu.Unlock()
+	if err := b.applyDoc(doc, false); err != nil {
+		return primaryErr
+	}
 	return fmt.Errorf("%w: %v", ErrLoadedFromCache, primaryErr)
 }
 
@@ -241,7 +328,16 @@ func (b *BindingsStore) Count() int {
 	return len(b.locToStation)
 }
 
-func writeJSONAtomic(path string, v any) error {
+// Metadata returns the active bindings' (layerId, mapVersion).
+func (b *BindingsStore) Metadata() (string, int) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.layerID, b.mapVersion
+}
+
+// writeJSONAtomicSync writes JSON to a temp file, calls f.Sync() to flush to disk,
+// closes the temp file, and atomically renames it over path.
+func writeJSONAtomicSync(path string, v any) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
@@ -250,7 +346,22 @@ func writeJSONAtomic(path string, v any) error {
 		return err
 	}
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	return os.Rename(tmp, path)

@@ -116,7 +116,8 @@ cmd/                             # Entry point (1 thư mục = 1 binary = 1 cont
   safety-supervisor/             # Giám sát an toàn & E-Stop fast path
   spatial-engine/                # Bản đồ 3 tầng PostgreSQL + Affine 6-DOF (:8081)
   adapter-asrs-gantry/           # Adapter thiết bị 1: AS/RS Gantry PLC S7 (DB999)
-  adapter-virtual-shuttle/       # Adapter thiết bị 2: Shuttle ảo
+  adapter-seer/                  # Adapter thiết bị 2: AMR bộ điều khiển SEER/RBK (TCP 5 cổng)
+  adapter-virtual-shuttle/       # Adapter thiết bị 3: Shuttle ảo
   # Thêm hãng mới: cmd/adapter-<hãng-hoặc-thiết-bị>/
 
 pkg/                             # Thư viện nền dùng chung — THUẦN giao thức & SDK
@@ -129,12 +130,13 @@ internal/                        # Code nội bộ platform (không import từ 
   platform/{config,health}/      # Hạ tầng dùng chung (env config, /healthz)
   adapters/                      # DRIVER THIẾT BỊ THẬT — 1 thư mục = 1 hãng/thiết bị
     asrs/                        # Driver Siemens S7 DB999 cho AS/RS Gantry
+    seer/                        # Driver TCP nhị phân 0x5A 0x01 cho AMR SEER/RBK (không gọi spatial)
     # Thêm hãng mới: internal/adapters/<tên-hãng>/ (VD: megvii/, vda5050/, elevator/)
 
 simulators/                      # TOÀN BỘ THIẾT BỊ ẢO — 1 thư mục = 1 thiết bị giả lập
   shuttle/                       # Xe Shuttle ảo (Goroutine, cùng go.mod)
   asrs-plc/                      # Tủ PLC Siemens S7 DB999 ảo (go.mod riêng, Web :8090, S7 :1102)
-  seer-amr/                      # Robot AMR SEER/RBK ảo (go.mod riêng, TCP 19204–19210, Web 2D :18080)
+  seer-amr/                      # Robot AMR SEER/RBK ảo (go.mod riêng, TCP 19204–19210, Admin :18080 chỉ bật ở profile dev)
   # Thêm thiết bị ảo: simulators/<tên-thiết-bị>/
 
 web/                             # GIAO DIỆN WEB — tách riêng hoàn toàn khỏi mã Go
@@ -213,7 +215,7 @@ go test ./...                                   # unit + e2e, không cần Docke
 Copy-Item deploy\.env.example deploy\.env       # đổi mật khẩu, bỏ # ở DATA_ROOT
 docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d
 docker compose -f deploy/docker-compose.yml --env-file deploy/.env --profile apps up -d --build
-docker compose -f deploy/docker-compose.yml --env-file deploy/.env --profile apps --profile dev up -d  # bật thêm Swagger UI offline (:8082)
+docker compose -f deploy/docker-compose.yml --env-file deploy/.env --profile apps --profile dev up -d  # bật thêm Swagger UI (:8082) và AMR Admin UI (:18080)
 go test -tags integration ./test/integration/...   # cần EMQX, PostgreSQL và/hoặc simulators/asrs-plc
 ```
 

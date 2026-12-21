@@ -31,17 +31,20 @@ var (
 type Channel string
 
 const (
-	ChanStatus     Channel = "status"     // default 19204
-	ChanControl    Channel = "control"    // default 19205
-	ChanNavigation Channel = "navigation" // default 19206
-	ChanConfig     Channel = "config"     // default 19207
-	ChanOther      Channel = "other"      // default 19210
+	ChanStatus             Channel = "status"              // default 19204
+	ChanControl            Channel = "control"             // default 19205
+	ChanNavigation         Channel = "navigation"          // default 19206 (normal: 3051, 3002)
+	ChanNavigationPriority Channel = "navigation_priority" // dedicated socket on NavigationPort for 3001/3003
+	ChanConfig             Channel = "config"              // default 19207
+	ChanOther              Channel = "other"               // default 19210
 )
 
 // SEER/RBK command IDs (response ID is always ReqID + 10000).
 const (
 	// Status channel
+	ReqEmergency       uint16 = 1012
 	ReqRobotStatusAll1 uint16 = 1100
+	ReqTaskStatus      uint16 = 1110
 
 	// Control channel
 	ReqStopRobot uint16 = 2000
@@ -252,6 +255,54 @@ type PreemptControlReq struct {
 // StatusAll1Req requests ReqRobotStatusAll1 (1100) without heavy LiDAR clouds.
 type StatusAll1Req struct {
 	ReturnLaser bool `json:"return_laser"`
+}
+
+// EmergencyResp is the response to ReqEmergency (1012).
+type EmergencyResp struct {
+	BaseResp
+	Emergency bool `json:"emergency"`
+	DriverEmc bool `json:"driver_emc"`
+	Electric  bool `json:"electric"`
+	SoftEmc   bool `json:"soft_emc"`
+}
+
+// HardwareEStopActive reports whether a physical/driver E-Stop is active on the robot.
+func (e EmergencyResp) HardwareEStopActive() bool {
+	return e.Emergency || e.DriverEmc
+}
+
+// TaskStatusItem mirrors one leg inside ReqTaskStatus (1110).
+type TaskStatusItem struct {
+	TaskID string `json:"task_id"`
+	Status int    `json:"status"`
+	Type   int    `json:"type"`
+}
+
+// TaskStatusPackage mirrors task_status_package in ReqTaskStatus (1110).
+type TaskStatusPackage struct {
+	ClosestTarget  string           `json:"closest_target"`
+	SourceName     string           `json:"source_name"`
+	TargetName     string           `json:"target_name"`
+	Percentage     float64          `json:"percentage"`
+	Distance       float64          `json:"distance"`
+	TaskStatusList []TaskStatusItem `json:"task_status_list"`
+	Info           string           `json:"info"`
+}
+
+// TaskStatusResp is the response to ReqTaskStatus (1110).
+type TaskStatusResp struct {
+	BaseResp
+	Package TaskStatusPackage `json:"task_status_package"`
+}
+
+// HasActiveTask reports whether any task leg reported by 1110 is waiting, running, or suspended.
+func (r TaskStatusResp) HasActiveTask() bool {
+	for _, item := range r.Package.TaskStatusList {
+		if item.Status == TaskStatusWaiting || item.Status == TaskStatusRunning || item.Status == TaskStatusSuspended {
+			return true
+		}
+	}
+	return false
 }
 
 // MetersToMM converts robot-local SEER meters to canonical millimeters.

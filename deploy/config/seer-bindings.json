@@ -1,0 +1,10 @@
+{
+  "mapVersion": 1,
+  "layerId": "layer-amr-seer",
+  "bindings": [
+    { "locationId": "PORT-HANDOVER-01", "vendorStationId": "LM1" },
+    { "locationId": "AMR-STN-02", "vendorStationId": "LM5" },
+    { "locationId": "AMR-STN-03", "vendorStationId": "LM10" },
+    { "locationId": "AMR-STN-04", "vendorStationId": "LM17" }
+  ]
+}

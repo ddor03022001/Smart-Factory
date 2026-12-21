@@ -175,7 +175,46 @@ services:
       - "19206:19206"
       - "19207:19207"
       - "19210:19210"
-      - "18080:18080"
+
+  # Dev-only proxy exposing AMR simulator Admin/Visualizer & Fault Injection UI (:18080):
+  #   docker compose -f deploy/docker-compose.yml --env-file deploy/.env --profile apps --profile dev up -d
+  amr-sim-admin:
+    <<: *restart
+    profiles: [dev]
+    image: nginx:1.27-alpine
+    depends_on: [amr-sim-seer]
+    ports: ["18080:18080"]
+    volumes:
+      - ./nginx/amr-admin.conf:/etc/nginx/conf.d/default.conf:ro
+
+  adapter-seer:
+    <<: *restart
+    profiles: [apps]
+    build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: adapter-seer } }
+    depends_on:
+      emqx: { condition: service_healthy }
+      amr-sim-seer: { condition: service_started }
+    environment:
+      <<: *app-env
+      DEVICE_ID: ${SEER_DEVICE_ID:-VAMR-001}
+      DEVICE_CLASS: amr
+      SEER_HOST: ${SEER_HOST:-amr-sim-seer}
+      SEER_STATUS_PORT: ${SEER_STATUS_PORT:-19204}
+      SEER_CONTROL_PORT: ${SEER_CONTROL_PORT:-19205}
+      SEER_NAV_PORT: ${SEER_NAV_PORT:-19206}
+      SEER_CONFIG_PORT: ${SEER_CONFIG_PORT:-19207}
+      SEER_OTHER_PORT: ${SEER_OTHER_PORT:-19210}
+      SEER_POLL_INTERVAL_MS: ${SEER_POLL_INTERVAL_MS:-200}
+      SEER_STALE_AFTER_MS: ${SEER_STALE_AFTER_MS:-2000}
+      SEER_PREEMPT_CONTROL: ${SEER_PREEMPT_CONTROL:-false}
+      SEER_LAYER_ID: ${SEER_LAYER_ID:-layer-amr-seer}
+      SEER_MAP_VERSION: ${SEER_MAP_VERSION:-1}
+      SEER_BINDINGS_FILE: /config/seer-bindings.json
+      SEER_BINDINGS_CACHE_FILE: /data/seer-bindings.cache.json
+      SEER_STATE_FILE: /data/seer-state.json
+    volumes:
+      - ./config/seer-bindings.json:/config/seer-bindings.json:ro
+      - ${DATA_ROOT:-../.data}/adapter-seer:/data
 
   adapter-asrs-gantry:
     <<: *restart

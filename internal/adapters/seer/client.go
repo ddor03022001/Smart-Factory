@@ -25,6 +25,8 @@ type Transport interface {
 	IsConnected() bool
 	OnOnlineChange(fn func(online bool))
 	StatusAll1(ctx context.Context) (StatusAll1, error)
+	EmergencyStatus(ctx context.Context) (EmergencyResp, error)
+	TaskStatus(ctx context.Context) (TaskStatusResp, error)
 	PureFixedPath(ctx context.Context, sourceID, targetStationID string) error
 	PauseNavigation(ctx context.Context) error
 	ResumeNavigation(ctx context.Context) error
@@ -156,11 +158,12 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	return &Client{
 		cfg: cfg,
 		channels: map[Channel]*channelConn{
-			ChanStatus:     mk(ChanStatus, cfg.StatusPort),
-			ChanControl:    mk(ChanControl, cfg.ControlPort),
-			ChanNavigation: mk(ChanNavigation, cfg.NavigationPort),
-			ChanConfig:     mk(ChanConfig, cfg.ConfigPort),
-			ChanOther:      mk(ChanOther, cfg.OtherPort),
+			ChanStatus:             mk(ChanStatus, cfg.StatusPort),
+			ChanControl:            mk(ChanControl, cfg.ControlPort),
+			ChanNavigation:         mk(ChanNavigation, cfg.NavigationPort),
+			ChanNavigationPriority: mk(ChanNavigationPriority, cfg.NavigationPort),
+			ChanConfig:             mk(ChanConfig, cfg.ConfigPort),
+			ChanOther:              mk(ChanOther, cfg.OtherPort),
 		},
 		now: time.Now,
 	}, nil
@@ -181,7 +184,7 @@ func (c *Client) IsConnected() bool {
 // Connect dials all required channels for this robot. If PreemptControl is explicitly
 // enabled in config, it also requests control lock (4005) on the Config channel.
 func (c *Client) Connect(ctx context.Context) error {
-	order := []Channel{ChanStatus, ChanControl, ChanNavigation, ChanOther}
+	order := []Channel{ChanStatus, ChanControl, ChanNavigation, ChanNavigationPriority, ChanOther}
 	if c.cfg.PreemptControl {
 		order = append(order, ChanConfig)
 	}
@@ -240,7 +243,39 @@ func (c *Client) StatusAll1(ctx context.Context) (StatusAll1, error) {
 	return st, nil
 }
 
-// PureFixedPath sends ReqPureFixedPath (3051) on the Navigation channel.
+// EmergencyStatus queries ReqEmergency (1012) on the Status channel to check hardware and software E-Stop flags.
+func (c *Client) EmergencyStatus(ctx context.Context) (EmergencyResp, error) {
+	body, err := c.call(ctx, ChanStatus, ReqEmergency, nil, true)
+	if err != nil {
+		return EmergencyResp{}, err
+	}
+	var em EmergencyResp
+	if err := json.Unmarshal(body, &em); err != nil {
+		return EmergencyResp{}, fmt.Errorf("seer: decode emergency_status: %w", err)
+	}
+	if em.RetCode != 0 {
+		return EmergencyResp{}, &RobotError{ReqID: ReqEmergency, RetCode: em.RetCode, ErrMsg: em.ErrMsg}
+	}
+	return em, nil
+}
+
+// TaskStatus queries ReqTaskStatus (1110) on the Status channel to inspect active navigation legs.
+func (c *Client) TaskStatus(ctx context.Context) (TaskStatusResp, error) {
+	body, err := c.call(ctx, ChanStatus, ReqTaskStatus, nil, true)
+	if err != nil {
+		return TaskStatusResp{}, err
+	}
+	var ts TaskStatusResp
+	if err := json.Unmarshal(body, &ts); err != nil {
+		return TaskStatusResp{}, fmt.Errorf("seer: decode task_status: %w", err)
+	}
+	if ts.RetCode != 0 {
+		return TaskStatusResp{}, &RobotError{ReqID: ReqTaskStatus, RetCode: ts.RetCode, ErrMsg: ts.ErrMsg}
+	}
+	return ts, nil
+}
+
+// PureFixedPath sends ReqPureFixedPath (3051) on the normal Navigation channel.
 func (c *Client) PureFixedPath(ctx context.Context, sourceID, targetStationID string) error {
 	if sourceID == "" {
 		sourceID = "SELF_POSITION"
@@ -252,16 +287,17 @@ func (c *Client) PureFixedPath(ctx context.Context, sourceID, targetStationID st
 	return checkBaseResp(ReqPureFixedPath, body)
 }
 
-// PauseNavigation sends ReqPauseNavigation (3001) on the Navigation channel (priority).
+// PauseNavigation sends ReqPauseNavigation (3001) on the dedicated priority Navigation
+// connection so it is never blocked by a pending 3051 request.
 func (c *Client) PauseNavigation(ctx context.Context) error {
-	body, err := c.call(ctx, ChanNavigation, ReqPauseNavigation, nil, true)
+	body, err := c.call(ctx, ChanNavigationPriority, ReqPauseNavigation, nil, true)
 	if err != nil {
 		return err
 	}
 	return checkBaseResp(ReqPauseNavigation, body)
 }
 
-// ResumeNavigation sends ReqResumeNavigate (3002) on the Navigation channel.
+// ResumeNavigation sends ReqResumeNavigate (3002) on the normal Navigation channel.
 func (c *Client) ResumeNavigation(ctx context.Context) error {
 	body, err := c.call(ctx, ChanNavigation, ReqResumeNavigate, nil, false)
 	if err != nil {
@@ -270,9 +306,10 @@ func (c *Client) ResumeNavigation(ctx context.Context) error {
 	return checkBaseResp(ReqResumeNavigate, body)
 }
 
-// CancelNavigation sends ReqCancelNavigate (3003) on the Navigation channel (priority).
+// CancelNavigation sends ReqCancelNavigate (3003) on the dedicated priority Navigation
+// connection so it is never blocked by a pending 3051 request.
 func (c *Client) CancelNavigation(ctx context.Context) error {
-	body, err := c.call(ctx, ChanNavigation, ReqCancelNavigate, nil, true)
+	body, err := c.call(ctx, ChanNavigationPriority, ReqCancelNavigate, nil, true)
 	if err != nil {
 		return err
 	}

@@ -270,3 +270,97 @@ func TestClientPreemptOptInAndReadTimeoutAndBackoffReconnect(t *testing.T) {
 		t.Fatalf("online transitions = %v, want [true false true]", got)
 	}
 }
+
+func TestClientPriorityNav3001And3003NotBlockedBySlow3051(t *testing.T) {
+	moveEntered := make(chan struct{}, 1)
+	releaseMove := make(chan struct{})
+
+	statusPort := startFakePort(t, func(conn net.Conn, req Frame) {
+		switch req.MsgType {
+		case ReqEmergency:
+			writeJSONResp(conn, req, EmergencyResp{BaseResp: BaseResp{RetCode: 0}, Emergency: true, SoftEmc: false})
+		case ReqTaskStatus:
+			writeJSONResp(conn, req, TaskStatusResp{
+				BaseResp: BaseResp{RetCode: 0},
+				Package: TaskStatusPackage{
+					TargetName:     "LM17",
+					TaskStatusList: []TaskStatusItem{{TaskID: "t1", Status: TaskStatusRunning, Type: 3}},
+				},
+			})
+		default:
+			writeJSONResp(conn, req, StatusAll1{BaseResp: BaseResp{RetCode: 0}, IsStop: true})
+		}
+	})
+	navPort := startFakePort(t, func(conn net.Conn, req Frame) {
+		if req.MsgType == ReqPureFixedPath {
+			moveEntered <- struct{}{}
+			<-releaseMove
+		}
+		writeJSONResp(conn, req, BaseResp{RetCode: 0})
+	})
+	okPort := func() *fakeSEERPort {
+		return startFakePort(t, func(conn net.Conn, req Frame) {
+			writeJSONResp(conn, req, BaseResp{RetCode: 0})
+		})
+	}
+	controlPort, cfgPort, otherPort := okPort(), okPort(), okPort()
+
+	cli, err := NewClient(ClientConfig{
+		Host:           "127.0.0.1",
+		StatusPort:     statusPort.port,
+		ControlPort:    controlPort.port,
+		NavigationPort: navPort.port,
+		ConfigPort:     cfgPort.port,
+		OtherPort:      otherPort.port,
+		ReadTimeout:    2 * time.Second,
+		WriteTimeout:   time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	ctx := context.Background()
+	if err := cli.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+
+	// Start a slow 3051 (PureFixedPath) that blocks on the fake Navigation server.
+	moveErrCh := make(chan error, 1)
+	go func() { moveErrCh <- cli.PureFixedPath(ctx, "SELF_POSITION", "LM17") }()
+
+	select {
+	case <-moveEntered:
+	case <-time.After(time.Second):
+		t.Fatal("3051 never reached fake server")
+	}
+
+	// While 3051 is STILL pending on ChanNavigation, 3001 (Pause) and 3003 (Cancel) MUST complete immediately!
+	if err := cli.PauseNavigation(ctx); err != nil {
+		t.Fatalf("3001 PauseNavigation blocked/failed while 3051 pending: %v", err)
+	}
+	if err := cli.CancelNavigation(ctx); err != nil {
+		t.Fatalf("3003 CancelNavigation blocked/failed while 3051 pending: %v", err)
+	}
+
+	// Also verify 1012 (EmergencyStatus) and 1110 (TaskStatus) round-trips.
+	em, err := cli.EmergencyStatus(ctx)
+	if err != nil || !em.HardwareEStopActive() {
+		t.Fatalf("EmergencyStatus = %+v err=%v", em, err)
+	}
+	ts, err := cli.TaskStatus(ctx)
+	if err != nil || !ts.HasActiveTask() || ts.Package.TargetName != "LM17" {
+		t.Fatalf("TaskStatus = %+v err=%v", ts, err)
+	}
+
+	// Release 3051 and confirm it finishes cleanly.
+	close(releaseMove)
+	select {
+	case err := <-moveErrCh:
+		if err != nil {
+			t.Fatalf("3051 returned error after release: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("3051 did not complete after release")
+	}
+}
