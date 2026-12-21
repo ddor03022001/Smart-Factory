@@ -221,3 +221,152 @@ func TestWillMarksOfflineOnAbruptDrop(t *testing.T) {
 		t.Fatalf("will = %+v", st)
 	}
 }
+
+type priorityPresenceStub struct {
+	ref           canonical.DeviceRef
+	mu            sync.Mutex
+	online        bool
+	presenceCb    func(bool)
+	moveStarted   chan struct{}
+	releaseMove   chan struct{}
+	priorityCalls []canonical.CommandType
+}
+
+func (p *priorityPresenceStub) Ref() canonical.DeviceRef      { return p.ref }
+func (p *priorityPresenceStub) Connect(context.Context) error { return nil }
+func (p *priorityPresenceStub) Close() error                  { return nil }
+func (p *priorityPresenceStub) PriorityControl() bool         { return true }
+func (p *priorityPresenceStub) Online() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.online
+}
+func (p *priorityPresenceStub) OnPresenceChange(fn func(bool)) {
+	p.mu.Lock()
+	p.presenceCb = fn
+	p.mu.Unlock()
+}
+func (p *priorityPresenceStub) setOnline(v bool) {
+	p.mu.Lock()
+	p.online = v
+	cb := p.presenceCb
+	p.mu.Unlock()
+	if cb != nil {
+		cb(v)
+	}
+}
+func (p *priorityPresenceStub) EmergencyStop() error { return nil }
+func (p *priorityPresenceStub) Snapshot() canonical.Telemetry {
+	return canonical.Telemetry{DeviceID: p.ref.ID, Status: canonical.StatusIdle, Battery: 100, Stopped: true}
+}
+func (p *priorityPresenceStub) Execute(ctx context.Context, c canonical.Command) error {
+	switch c.Type {
+	case canonical.CmdMove:
+		select {
+		case p.moveStarted <- struct{}{}:
+		default:
+		}
+		select {
+		case <-p.releaseMove:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	case canonical.CmdStop, canonical.CmdCancel, canonical.CmdPause:
+		p.mu.Lock()
+		p.priorityCalls = append(p.priorityCalls, c.Type)
+		p.mu.Unlock()
+		return nil
+	default:
+		return nil
+	}
+}
+
+func TestPresenceSourcePublishesImmediateOfflineAndRecovery(t *testing.T) {
+	hub := membus.NewHub()
+	obs := hub.Connect(nil)
+	status := testutil.Collect(t, obs, ref.Topic(canonical.KindStatus))
+
+	ad := &priorityPresenceStub{ref: ref, online: true}
+	r, err := adaptersdk.NewRunner(ad, hub.Connect(adaptersdk.WillFor(ref)), 50*time.Millisecond, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = r.Run(ctx) }()
+
+	testutil.Eventually(t, time.Second, func() bool { return len(status.All()) == 1 }, "initial ONLINE")
+
+	// Duplicate true is ignored; dropping vendor link immediately emits OFFLINE; reconnect emits ONLINE.
+	ad.setOnline(true)
+	ad.setOnline(false)
+	testutil.Eventually(t, time.Second, func() bool { return len(status.All()) == 2 }, "immediate OFFLINE")
+	ad.setOnline(true)
+	testutil.Eventually(t, time.Second, func() bool { return len(status.All()) == 3 }, "recovered ONLINE")
+
+	var seq []canonical.Presence
+	for _, m := range status.All() {
+		var st canonical.Status
+		_ = json.Unmarshal(m.Payload, &st)
+		seq = append(seq, st.Presence)
+	}
+	if seq[0] != canonical.PresenceOnline || seq[1] != canonical.PresenceOffline || seq[2] != canonical.PresenceOnline {
+		t.Fatalf("presence sequence = %v, want [ONLINE OFFLINE ONLINE]", seq)
+	}
+}
+
+func TestPriorityCommandsBypassBlockedNormalQueue(t *testing.T) {
+	hub := membus.NewHub()
+	obs := hub.Connect(nil)
+	ackC := testutil.Collect(t, obs, ref.Topic(canonical.KindAck))
+	status := testutil.Collect(t, obs, ref.Topic(canonical.KindStatus))
+
+	ad := &priorityPresenceStub{
+		ref:         ref,
+		online:      true,
+		moveStarted: make(chan struct{}, 1),
+		releaseMove: make(chan struct{}),
+	}
+	r, err := adaptersdk.NewRunner(ad, hub.Connect(adaptersdk.WillFor(ref)), 50*time.Millisecond, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = r.Run(ctx) }()
+
+	testutil.Eventually(t, time.Second, func() bool { return len(status.All()) >= 1 }, "runner online")
+
+	// Start a slow MOVE that blocks the normal worker, plus a second queued MOVE behind it.
+	send(t, obs, canonical.Command{CommandID: "m1", DeviceID: "DEV1", Type: canonical.CmdMove, Params: map[string]any{"locationId": "LOC-1"}})
+	select {
+	case <-ad.moveStarted:
+	case <-time.After(time.Second):
+		t.Fatal("m1 never started on normal worker")
+	}
+	send(t, obs, canonical.Command{CommandID: "m2", DeviceID: "DEV1", Type: canonical.CmdMove, Params: map[string]any{"locationId": "LOC-2"}})
+
+	// Send PAUSE, STOP, and CANCEL while m1 is STILL blocked: all must ack immediately and m2 must be drained!
+	send(t, obs, canonical.Command{CommandID: "p1", DeviceID: "DEV1", Type: canonical.CmdPause})
+	send(t, obs, canonical.Command{CommandID: "s1", DeviceID: "DEV1", Type: canonical.CmdStop})
+	send(t, obs, canonical.Command{CommandID: "c1", DeviceID: "DEV1", Type: canonical.CmdCancel})
+
+	testutil.Eventually(t, time.Second, func() bool {
+		got := map[string]canonical.Ack{}
+		for _, a := range acks(ackC) {
+			got[a.CommandID] = a
+		}
+		return got["p1"].Accepted && got["s1"].Accepted && got["c1"].Accepted && !got["m2"].Accepted && got["m2"].CommandID == "m2"
+	}, "priority commands acked and queued m2 drained before m1 unblocks")
+
+	close(ad.releaseMove)
+	testutil.Eventually(t, time.Second, func() bool {
+		for _, a := range acks(ackC) {
+			if a.CommandID == "m1" && a.Accepted {
+				return true
+			}
+		}
+		return false
+	}, "m1 acked after unblock")
+}

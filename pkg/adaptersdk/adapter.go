@@ -27,6 +27,21 @@ type Adapter interface {
 	Close() error
 }
 
+// PresenceSource is an optional interface an Adapter may implement to report
+// live vendor-link connectivity. When implemented, Runner publishes ONLINE or
+// OFFLINE immediately on status whenever the callback fires, complementing LWT.
+type PresenceSource interface {
+	Online() bool
+	OnPresenceChange(fn func(online bool))
+}
+
+// PriorityAdapter is an optional interface an Adapter may implement to isolate
+// normal commands (MOVE, RESUME, ...) on a dedicated worker queue so priority
+// commands (ESTOP, STOP, CANCEL, PAUSE) run immediately without waiting.
+type PriorityAdapter interface {
+	PriorityControl() bool
+}
+
 // WillFor builds the last-will that marks ref OFFLINE if its connection drops.
 // Pass it to the bus constructor.
 func WillFor(ref canonical.DeviceRef) *bus.Will {

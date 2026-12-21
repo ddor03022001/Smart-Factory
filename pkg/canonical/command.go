@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 )
 
@@ -11,14 +12,15 @@ import (
 type CommandType string
 
 const (
-	CmdMove     CommandType = "MOVE"     // params: x, y (mm)
+	CmdMove     CommandType = "MOVE"     // params: (x, y mm) OR locationId (string)
 	CmdLift     CommandType = "LIFT"     // params: up (bool)
 	CmdInbound  CommandType = "INBOUND"  // params: row (>=1), rack (1|2), level (>=1)
 	CmdOutbound CommandType = "OUTBOUND" // params: row (>=1), rack (1|2), level (>=1), area (0|1, optional)
-	CmdCancel   CommandType = "CANCEL"   // cancels active storage job
+	CmdPause    CommandType = "PAUSE"    // pauses active navigation (resumable via RESUME)
+	CmdCancel   CommandType = "CANCEL"   // cancels active job/navigation
 	CmdStop     CommandType = "STOP"     // controlled stop
 	CmdEStop    CommandType = "ESTOP"    // immediate stop, latches until RESUME
-	CmdResume   CommandType = "RESUME"   // clears a latched E-Stop
+	CmdResume   CommandType = "RESUME"   // clears latched E-Stop or resumes paused navigation
 )
 
 // ErrInvalidCommand wraps every Command validation failure.
@@ -41,10 +43,11 @@ func (c Command) Validate() error {
 	}
 	switch c.Type {
 	case CmdMove:
+		_, okLoc := c.String("locationId")
 		_, okX := c.Float("x")
 		_, okY := c.Float("y")
-		if !okX || !okY {
-			return fmt.Errorf("%w: MOVE needs numeric x and y", ErrInvalidCommand)
+		if !okLoc && (!okX || !okY) {
+			return fmt.Errorf("%w: MOVE needs numeric x and y or non-empty locationId", ErrInvalidCommand)
 		}
 	case CmdLift:
 		if _, ok := c.Bool("up"); !ok {
@@ -64,7 +67,7 @@ func (c Command) Validate() error {
 				return fmt.Errorf("%w: OUTBOUND area must be 0 or 1", ErrInvalidCommand)
 			}
 		}
-	case CmdCancel, CmdStop, CmdEStop, CmdResume:
+	case CmdPause, CmdCancel, CmdStop, CmdEStop, CmdResume:
 	default:
 		return fmt.Errorf("%w: unknown type %q", ErrInvalidCommand, c.Type)
 	}
@@ -116,4 +119,13 @@ func (c Command) Int(key string) (int, bool) {
 func (c Command) Bool(key string) (bool, bool) {
 	v, ok := c.Params[key].(bool)
 	return v, ok
+}
+
+// String reads a non-empty string parameter.
+func (c Command) String(key string) (string, bool) {
+	v, ok := c.Params[key].(string)
+	if !ok || strings.TrimSpace(v) == "" {
+		return "", false
+	}
+	return v, true
 }

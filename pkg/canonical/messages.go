@@ -26,17 +26,20 @@ const (
 
 // Telemetry is published by an adapter on every tick and after every E-Stop.
 type Telemetry struct {
-	DeviceID  string       `json:"deviceId"`
-	Status    DeviceStatus `json:"status"`
-	XMM       float64      `json:"xMm"`
-	YMM       float64      `json:"yMm"`
-	ZMM       float64      `json:"zMm,omitempty"`
-	Lifted    bool         `json:"lifted"`
-	Battery   int          `json:"battery"`
-	Stopped   bool         `json:"stopped"` // true when no axis is moving
-	JobState  string       `json:"jobState,omitempty"`
-	ErrorCode string       `json:"errorCode,omitempty"`
-	Timestamp time.Time    `json:"ts"`
+	DeviceID        string       `json:"deviceId"`
+	Status          DeviceStatus `json:"status"`
+	XMM             float64      `json:"xMm"`
+	YMM             float64      `json:"yMm"`
+	ZMM             float64      `json:"zMm,omitempty"`
+	HeadingDeg      float64      `json:"headingDeg,omitempty"`
+	CurrentLocation string       `json:"currentLocation,omitempty"`
+	Lifted          bool         `json:"lifted"`
+	Battery         int          `json:"battery"`
+	Stopped         bool         `json:"stopped"` // true when no axis is moving
+	Stale           bool         `json:"stale,omitempty"`
+	JobState        string       `json:"jobState,omitempty"`
+	ErrorCode       string       `json:"errorCode,omitempty"`
+	Timestamp       time.Time    `json:"ts"`
 }
 
 // Ack answers one Command.
