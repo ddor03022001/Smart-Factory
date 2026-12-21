@@ -2,9 +2,12 @@
   "mapVersion": 1,
   "layerId": "layer-amr-seer",
   "bindings": [
-    { "locationId": "PORT-HANDOVER-01", "vendorStationId": "LM1" },
-    { "locationId": "AMR-STN-02", "vendorStationId": "LM5" },
-    { "locationId": "AMR-STN-03", "vendorStationId": "LM10" },
-    { "locationId": "AMR-STN-04", "vendorStationId": "LM17" }
+    { "locationId": "OFFICE-LM2", "vendorStationId": "LM2" },
+    { "locationId": "OFFICE-LM3", "vendorStationId": "LM3" },
+    { "locationId": "OFFICE-LM4", "vendorStationId": "LM4" },
+    { "locationId": "OFFICE-LM5", "vendorStationId": "LM5" },
+    { "locationId": "OFFICE-LM7", "vendorStationId": "LM7" },
+    { "locationId": "OFFICE-LM8", "vendorStationId": "LM8" },
+    { "locationId": "OFFICE-LM9", "vendorStationId": "LM9" }
   ]
 }

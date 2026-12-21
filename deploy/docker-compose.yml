@@ -157,8 +157,8 @@ services:
       VEHICLE_ID: VAMR-001
       ROBOT_IP: amr-sim-seer
       MAPS_DIR: /app/maps
-      INITIAL_MAP: rd0202
-      INITIAL_STATION: LM1
+      INITIAL_MAP: RD1812
+      INITIAL_STATION: LM2
       INITIAL_BATTERY: "0.85"
       AUTO_MOTOR_ENABLE: "true"
       STATUS_PORT: "19204"
