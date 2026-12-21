@@ -86,6 +86,28 @@ func TestStaleTelemetryBeforeTriggerDoesNotCount(t *testing.T) {
 	}
 }
 
+func TestTelemetryWithStaleFlagNeverConfirmsStopped(t *testing.T) {
+	hub := membus.NewHub()
+	sup, _ := New(cfg(), hub.Connect(nil), nil)
+	_ = sup.Start(context.Background())
+
+	dev := hub.Connect(nil)
+	// Device responds to E-Stop with Stale=true (even with Stopped=true): must NOT be treated as confirmed stopped.
+	_ = dev.Subscribe(canonical.ZoneTopic("S", "Z", canonical.ZoneEStop), func(string, []byte) {
+		b, _ := json.Marshal(canonical.Telemetry{DeviceID: "AMR1", Stopped: true, Stale: true})
+		_ = dev.Publish(ref("AMR1").Topic(canonical.KindTelemetry), b, false)
+	})
+	telemetry(dev, "AMR1", false)
+
+	res, err := sup.Trigger(context.Background(), "stale check")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Complete || res.Total != 1 || res.Stopped != 0 || len(res.Pending) != 1 || res.Pending[0] != "AMR1" {
+		t.Fatalf("stale telemetry falsely confirmed stopped: %+v", res)
+	}
+}
+
 func TestOfflineAndStaleDevicesAreNotAwaited(t *testing.T) {
 	hub := membus.NewHub()
 	c := cfg()

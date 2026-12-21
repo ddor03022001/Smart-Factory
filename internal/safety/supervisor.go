@@ -122,7 +122,8 @@ func (s *Supervisor) onTelemetry(topic string, p []byte) {
 	defer s.mu.Unlock()
 	st := s.state(ref.ID)
 	s.seq++
-	st.offline, st.stopped, st.seenAt, st.seq = false, t.Stopped, s.now(), s.seq
+	// Stale telemetry can never confirm that a device has stopped.
+	st.offline, st.stopped, st.seenAt, st.seq = false, t.Stopped && !t.Stale, s.now(), s.seq
 }
 
 func (s *Supervisor) onStatus(topic string, p []byte) {

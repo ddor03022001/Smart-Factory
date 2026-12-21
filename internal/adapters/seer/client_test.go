@@ -1,0 +1,272 @@
+package seer
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"smartfactory/test/testutil"
+)
+
+type fakeSEERPort struct {
+	ln      net.Listener
+	port    int
+	handler func(conn net.Conn, req Frame)
+	mu      sync.Mutex
+	conns   []net.Conn
+}
+
+func startFakePort(t *testing.T, handler func(conn net.Conn, req Frame)) *fakeSEERPort {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := &fakeSEERPort{
+		ln:      ln,
+		port:    ln.Addr().(*net.TCPAddr).Port,
+		handler: handler,
+	}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			fp.mu.Lock()
+			fp.conns = append(fp.conns, c)
+			fp.mu.Unlock()
+			go func(conn net.Conn) {
+				defer conn.Close()
+				fr := NewFrameReader(conn, DefaultMaxBodyBytes)
+				for {
+					f, err := fr.ReadFrame()
+					if err != nil {
+						return
+					}
+					fp.handler(conn, f)
+				}
+			}(c)
+		}
+	}()
+	t.Cleanup(func() { fp.closeAll() })
+	return fp
+}
+
+func (fp *fakeSEERPort) closeConns() {
+	fp.mu.Lock()
+	defer fp.mu.Unlock()
+	for _, c := range fp.conns {
+		_ = c.Close()
+	}
+	fp.conns = nil
+}
+
+func (fp *fakeSEERPort) closeAll() {
+	_ = fp.ln.Close()
+	fp.closeConns()
+}
+
+func writeJSONResp(conn net.Conn, req Frame, body any) {
+	b, _ := json.Marshal(body)
+	_ = WriteFrame(conn, ResponseID(req.MsgType), req.Seq, b)
+}
+
+func TestClientConfigRequiresExplicitPorts(t *testing.T) {
+	if _, err := NewClient(ClientConfig{Host: "127.0.0.1"}); err == nil {
+		t.Fatal("expected error when ports are missing")
+	}
+	if _, err := NewClient(ClientConfig{StatusPort: 1, ControlPort: 2, NavigationPort: 3, ConfigPort: 4, OtherPort: 5}); err == nil {
+		t.Fatal("expected error when host is missing")
+	}
+}
+
+func TestClientSeqMatchingFragmentationAndPriorityNotBlockedByStatus(t *testing.T) {
+	statusEntered := make(chan struct{}, 1)
+	releaseStatus := make(chan struct{})
+	var preemptCalled atomic.Bool
+
+	// Status port blocks on first request so we can prove Control/Other priority channels stay unblocked.
+	var statusCalls atomic.Int32
+	statusPort := startFakePort(t, func(conn net.Conn, req Frame) {
+		n := statusCalls.Add(1)
+		if n == 1 {
+			statusEntered <- struct{}{}
+			<-releaseStatus
+		}
+		// Send a stale seq frame coalesced with the real matching seq frame, delivered byte-by-byte.
+		stale := EncodeFrame(ResponseID(req.MsgType), req.Seq+99, []byte(`{"ret_code":0,"x":999}`))
+		real, _ := json.Marshal(StatusAll1{BaseResp: BaseResp{RetCode: 0}, X: 2.5, Y: -1.0, BatteryLevel: 0.75, IsStop: true})
+		match := EncodeFrame(ResponseID(req.MsgType), req.Seq, real)
+		combined := append(stale, match...)
+		for i := 0; i < len(combined); i += 5 {
+			end := min(i+5, len(combined))
+			_, _ = conn.Write(combined[i:end])
+		}
+	})
+	controlPort := startFakePort(t, func(conn net.Conn, req Frame) {
+		writeJSONResp(conn, req, BaseResp{RetCode: 0})
+	})
+	navPort := startFakePort(t, func(conn net.Conn, req Frame) {
+		writeJSONResp(conn, req, BaseResp{RetCode: 0})
+	})
+	cfgPort := startFakePort(t, func(conn net.Conn, req Frame) {
+		if req.MsgType == ReqPreemptControl {
+			preemptCalled.Store(true)
+		}
+		writeJSONResp(conn, req, BaseResp{RetCode: 0})
+	})
+	otherPort := startFakePort(t, func(conn net.Conn, req Frame) {
+		writeJSONResp(conn, req, BaseResp{RetCode: 0})
+	})
+
+	cli, err := NewClient(ClientConfig{
+		Host:           "127.0.0.1",
+		StatusPort:     statusPort.port,
+		ControlPort:    controlPort.port,
+		NavigationPort: navPort.port,
+		ConfigPort:     cfgPort.port,
+		OtherPort:      otherPort.port,
+		ReadTimeout:    2 * time.Second,
+		WriteTimeout:   time.Second,
+		// PreemptControl intentionally left false (default).
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	ctx := context.Background()
+	if err := cli.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if preemptCalled.Load() {
+		t.Fatal("4005 PreemptControl must NOT be called when PreemptControl=false")
+	}
+
+	// Start slow StatusAll1 poll in background.
+	stResCh := make(chan StatusAll1, 1)
+	stErrCh := make(chan error, 1)
+	go func() {
+		st, err := cli.StatusAll1(ctx)
+		if err != nil {
+			stErrCh <- err
+			return
+		}
+		stResCh <- st
+	}()
+
+	<-statusEntered
+
+	// While StatusAll1 is STILL blocked, priority commands on Control, Other, and Navigation MUST succeed immediately!
+	if err := cli.StopRobot(ctx); err != nil {
+		t.Fatalf("StopRobot blocked or failed: %v", err)
+	}
+	if err := cli.SoftEmergency(ctx, true); err != nil {
+		t.Fatalf("SoftEmergency blocked or failed: %v", err)
+	}
+	if err := cli.CancelNavigation(ctx); err != nil {
+		t.Fatalf("CancelNavigation blocked or failed: %v", err)
+	}
+
+	// Now unblock StatusAll1 and verify stale seq was skipped and fragmented+coalesced frame decoded cleanly.
+	close(releaseStatus)
+	select {
+	case err := <-stErrCh:
+		t.Fatalf("StatusAll1 err: %v", err)
+	case st := <-stResCh:
+		if st.X != 2.5 || st.Y != -1.0 || st.BatteryLevel != 0.75 || !st.IsStop {
+			t.Fatalf("StatusAll1 = %+v", st)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("StatusAll1 did not return after unblock")
+	}
+}
+
+func TestClientPreemptOptInAndReadTimeoutAndBackoffReconnect(t *testing.T) {
+	var preemptCount atomic.Int32
+	var failReadOnce atomic.Bool
+	failReadOnce.Store(true)
+
+	statusPort := startFakePort(t, func(conn net.Conn, req Frame) {
+		if failReadOnce.Swap(false) {
+			// Hold silently to trigger per-channel read timeout.
+			return
+		}
+		writeJSONResp(conn, req, StatusAll1{BaseResp: BaseResp{RetCode: 0}, X: 1.0, IsStop: true})
+	})
+	okPort := func() *fakeSEERPort {
+		return startFakePort(t, func(conn net.Conn, req Frame) {
+			if req.MsgType == ReqPreemptControl {
+				preemptCount.Add(1)
+			}
+			writeJSONResp(conn, req, BaseResp{RetCode: 0})
+		})
+	}
+	controlPort, navPort, cfgPort, otherPort := okPort(), okPort(), okPort(), okPort()
+
+	cli, err := NewClient(ClientConfig{
+		Host:           "127.0.0.1",
+		StatusPort:     statusPort.port,
+		ControlPort:    controlPort.port,
+		NavigationPort: navPort.port,
+		ConfigPort:     cfgPort.port,
+		OtherPort:      otherPort.port,
+		ReadTimeout:    60 * time.Millisecond,
+		WriteTimeout:   200 * time.Millisecond,
+		BackoffMin:     40 * time.Millisecond,
+		BackoffMax:     160 * time.Millisecond,
+		PreemptControl: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	var mu sync.Mutex
+	var transitions []bool
+	cli.OnOnlineChange(func(online bool) {
+		mu.Lock()
+		transitions = append(transitions, online)
+		mu.Unlock()
+	})
+
+	ctx := context.Background()
+	if err := cli.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if preemptCount.Load() != 1 {
+		t.Fatalf("PreemptControl calls = %d, want 1", preemptCount.Load())
+	}
+
+	// First StatusAll1 hits ReadTimeout -> drops Status channel & triggers backoff + offline callback.
+	if _, err := cli.StatusAll1(ctx); err == nil {
+		t.Fatal("expected read timeout error")
+	}
+	if cli.IsConnected() {
+		t.Fatal("expected IsConnected=false after read timeout drop")
+	}
+
+	// Immediate retry during backoff window returns ErrBackoffWait.
+	if _, err := cli.StatusAll1(ctx); !errors.Is(err, ErrBackoffWait) {
+		t.Fatalf("immediate retry err = %v, want ErrBackoffWait", err)
+	}
+
+	// After backoff elapses, StatusAll1 reconnects cleanly and succeeds (no time.Sleep, use Eventually).
+	testutil.Eventually(t, time.Second, func() bool {
+		st, err := cli.StatusAll1(ctx)
+		return err == nil && st.X == 1.0
+	}, "client reconnects after backoff")
+
+	mu.Lock()
+	got := append([]bool(nil), transitions...)
+	mu.Unlock()
+	if len(got) < 3 || !got[0] || got[1] || !got[2] {
+		t.Fatalf("online transitions = %v, want [true false true]", got)
+	}
+}
