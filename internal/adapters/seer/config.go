@@ -20,6 +20,8 @@ type EnvConfig struct {
 	LayerID          string
 	MapVersion       int
 	StateFile        string
+	MaxSeenCommands  int
+	SeenCommandTTL   time.Duration
 }
 
 // LoadEnvConfig reads SEER adapter environment variables and validates them.
@@ -84,6 +86,14 @@ func LoadEnvConfig() (EnvConfig, error) {
 	if err != nil {
 		return EnvConfig{}, err
 	}
+	maxSeen, err := envInt("SEER_MAX_SEEN_COMMANDS", DefaultMaxSeenCommands, 1)
+	if err != nil {
+		return EnvConfig{}, err
+	}
+	seenTTLHours, err := envInt("SEER_SEEN_CMD_TTL_HOURS", int(DefaultSeenCommandTTL/time.Hour), 1)
+	if err != nil {
+		return EnvConfig{}, err
+	}
 
 	out := EnvConfig{
 		Client: ClientConfig{
@@ -102,14 +112,16 @@ func LoadEnvConfig() (EnvConfig, error) {
 			PreemptControl:  preempt,
 			PreemptNickName: envStr("SEER_PREEMPT_NICKNAME", "smartfactory-adapter-seer"),
 		},
-		PollInterval:  pollInterval,
-		StaleAfter:    staleAfter,
-		BindingsFile:  strings.TrimSpace(os.Getenv("SEER_BINDINGS_FILE")),
-		BindingsCache: envStr("SEER_BINDINGS_CACHE_FILE", "./data/seer-bindings.cache.json"),
-		BindingsJSON:  strings.TrimSpace(os.Getenv("SEER_BINDINGS_JSON")),
-		LayerID:       strings.TrimSpace(os.Getenv("SEER_LAYER_ID")),
-		MapVersion:    mapVersion,
-		StateFile:     envStr("SEER_STATE_FILE", "./data/seer-state.json"),
+		PollInterval:    pollInterval,
+		StaleAfter:      staleAfter,
+		BindingsFile:    strings.TrimSpace(os.Getenv("SEER_BINDINGS_FILE")),
+		BindingsCache:   envStr("SEER_BINDINGS_CACHE_FILE", "./data/seer-bindings.cache.json"),
+		BindingsJSON:    strings.TrimSpace(os.Getenv("SEER_BINDINGS_JSON")),
+		LayerID:         strings.TrimSpace(os.Getenv("SEER_LAYER_ID")),
+		MapVersion:      mapVersion,
+		StateFile:       envStr("SEER_STATE_FILE", "./data/seer-state.json"),
+		MaxSeenCommands: maxSeen,
+		SeenCommandTTL:  time.Duration(seenTTLHours) * time.Hour,
 	}
 	if err := out.Client.Validate(); err != nil {
 		return EnvConfig{}, err

@@ -8,6 +8,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -110,6 +111,7 @@ type channelConn struct {
 	stateMu    sync.Mutex
 	connected  bool
 	closed     bool
+	dialGen    uint64
 	backoff    time.Duration
 	nextDialAt time.Time
 }
@@ -130,9 +132,10 @@ func (ch *channelConn) nextSeq() uint16 {
 
 // Client manages 5 independent TCP connections to a single SEER/RBK AMR.
 type Client struct {
-	cfg      ClientConfig
-	channels map[Channel]*channelConn
-	now      func() time.Time
+	cfg           ClientConfig
+	channels      map[Channel]*channelConn
+	now           func() time.Time
+	statusDropGen atomic.Uint64
 
 	cbMu       sync.Mutex
 	onOnline   func(bool)
@@ -402,10 +405,28 @@ func (c *Client) call(ctx context.Context, role Channel, reqID uint16, payload a
 }
 
 func (c *Client) ensureConnectedLocked(ctx context.Context, ch *channelConn, bypassBackoff bool) error {
+	curGen := c.statusDropGen.Load()
 	ch.stateMu.Lock()
 	if ch.closed {
 		ch.stateMu.Unlock()
 		return ErrDisconnected
+	}
+	// If the authoritative Status channel dropped since this auxiliary channel was dialed,
+	// proactively discard the potentially half-closed idle socket and re-dial fresh before writing.
+	if ch.connected && ch.conn != nil && ch.role != ChanStatus && ch.dialGen != curGen {
+		oldConn := ch.conn
+		ch.conn = nil
+		ch.reader = nil
+		ch.connected = false
+		ch.backoff = c.cfg.BackoffMin
+		ch.nextDialAt = time.Time{}
+		ch.stateMu.Unlock()
+		_ = oldConn.Close()
+		ch.stateMu.Lock()
+		if ch.closed {
+			ch.stateMu.Unlock()
+			return ErrDisconnected
+		}
 	}
 	if ch.connected && ch.conn != nil {
 		ch.stateMu.Unlock()
@@ -452,6 +473,7 @@ func (c *Client) ensureConnectedLocked(ctx context.Context, ch *channelConn, byp
 		return ErrDisconnected
 	}
 	ch.connected = true
+	ch.dialGen = c.statusDropGen.Load()
 	ch.backoff = c.cfg.BackoffMin
 	ch.nextDialAt = time.Time{}
 	ch.stateMu.Unlock()
@@ -461,6 +483,9 @@ func (c *Client) ensureConnectedLocked(ctx context.Context, ch *channelConn, byp
 }
 
 func (c *Client) dropChannelLocked(ch *channelConn) {
+	if ch.role == ChanStatus {
+		c.statusDropGen.Add(1)
+	}
 	if ch.conn != nil {
 		_ = ch.conn.Close()
 		ch.conn = nil

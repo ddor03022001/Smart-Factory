@@ -364,3 +364,65 @@ func TestClientPriorityNav3001And3003NotBlockedBySlow3051(t *testing.T) {
 		t.Fatal("3051 did not complete after release")
 	}
 }
+
+func TestClientRedialsIdleAuxiliaryChannelAfterStatusDrop(t *testing.T) {
+	statusPort := startFakePort(t, func(conn net.Conn, req Frame) {
+		writeJSONResp(conn, req, StatusAll1{BaseResp: BaseResp{RetCode: 0}, IsStop: true})
+	})
+	var navCalls atomic.Int32
+	navPort := startFakePort(t, func(conn net.Conn, req Frame) {
+		navCalls.Add(1)
+		writeJSONResp(conn, req, BaseResp{RetCode: 0})
+	})
+	okPort := func() *fakeSEERPort {
+		return startFakePort(t, func(conn net.Conn, req Frame) {
+			writeJSONResp(conn, req, BaseResp{RetCode: 0})
+		})
+	}
+	controlPort, cfgPort, otherPort := okPort(), okPort(), okPort()
+
+	cli, err := NewClient(ClientConfig{
+		Host:           "127.0.0.1",
+		StatusPort:     statusPort.port,
+		ControlPort:    controlPort.port,
+		NavigationPort: navPort.port,
+		ConfigPort:     cfgPort.port,
+		OtherPort:      otherPort.port,
+		ReadTimeout:    300 * time.Millisecond,
+		WriteTimeout:   300 * time.Millisecond,
+		BackoffMin:     10 * time.Millisecond,
+		BackoffMax:     30 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	ctx := context.Background()
+	if err := cli.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+
+	// Simulate robot reboot / full TCP drop across all ports.
+	statusPort.closeConns()
+	navPort.closeConns()
+
+	// Wait for Status channel to detect drop (bumps statusDropGen) and reconnect.
+	testutil.Eventually(t, time.Second, func() bool {
+		_, err := cli.StatusAll1(ctx)
+		return err != nil
+	}, "status channel detects drop")
+	testutil.Eventually(t, time.Second, func() bool {
+		_, err := cli.StatusAll1(ctx)
+		return err == nil
+	}, "status channel reconnects")
+
+	// Next command on previously-idle ChanNavigation MUST proactively re-dial fresh instead
+	// of writing to the zombie socket from before the disconnect!
+	if err := cli.PureFixedPath(ctx, "SELF_POSITION", "LM17"); err != nil {
+		t.Fatalf("PureFixedPath after status reconnect failed on stale socket: %v", err)
+	}
+	if navCalls.Load() != 1 {
+		t.Fatalf("navCalls = %d, want 1", navCalls.Load())
+	}
+}

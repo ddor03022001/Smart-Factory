@@ -136,7 +136,7 @@ internal/                        # Code nội bộ platform (không import từ 
 simulators/                      # TOÀN BỘ THIẾT BỊ ẢO — 1 thư mục = 1 thiết bị giả lập
   shuttle/                       # Xe Shuttle ảo (Goroutine, cùng go.mod)
   asrs-plc/                      # Tủ PLC Siemens S7 DB999 ảo (go.mod riêng, Web :8090, S7 :1102)
-  seer-amr/                      # Robot AMR SEER/RBK ảo (go.mod riêng, TCP 19204–19210, Admin :18080 chỉ bật ở profile dev)
+  seer-amr/                      # Robot AMR SEER/RBK ảo (go.mod riêng, TCP 19204–19210, Admin 127.0.0.1:18080 chỉ bật ở profile dev)
   # Thêm thiết bị ảo: simulators/<tên-thiết-bị>/
 
 web/                             # GIAO DIỆN WEB — tách riêng hoàn toàn khỏi mã Go
@@ -215,9 +215,36 @@ go test ./...                                   # unit + e2e, không cần Docke
 Copy-Item deploy\.env.example deploy\.env       # đổi mật khẩu, bỏ # ở DATA_ROOT
 docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d
 docker compose -f deploy/docker-compose.yml --env-file deploy/.env --profile apps up -d --build
-docker compose -f deploy/docker-compose.yml --env-file deploy/.env --profile apps --profile dev up -d  # bật thêm Swagger UI (:8082) và AMR Admin UI (:18080)
+docker compose -f deploy/docker-compose.yml --env-file deploy/.env --profile apps --profile dev up -d  # bật thêm Swagger UI (:8082) và AMR Admin UI (127.0.0.1:18080)
 go test -tags integration ./test/integration/...   # cần EMQX, PostgreSQL và/hoặc simulators/asrs-plc
+go test -tags integration -v -run TestSEERAMR ./test/integration/...  # tự khởi chạy simulators/seer-amr cục bộ, không cần Docker
 ```
+
+### Tạo file `bindings` cho `adapter-seer` từ bản đồ 3 tầng (không gọi `spatial-engine` lúc chạy)
+
+`adapter-seer` đọc file ánh xạ `locationId -> vendorStationId` cục bộ (`SEER_BINDINGS_FILE`, mẫu tại [deploy/config/seer-bindings.json](./deploy/config/seer-bindings.json)) và **không** gọi API `spatial-engine` khi thực thi lệnh.
+
+1. Lấy bản đồ đang hoạt động của kho từ `spatial-engine`:
+   ```powershell
+   Invoke-RestMethod http://localhost:8081/api/v1/warehouses/WH01/map/active | ConvertTo-Json -Depth 10
+   ```
+2. Trong JSON trả về, đọc `version` (ghi vào `mapVersion`), chọn lớp AMR SEER cần chạy trong `deviceLayers[]` lấy `layerId`, và trích mảng `bindings[]` (`locationId` ↔ `vendorStationId` tương ứng mã trạm `LM*` trên bản đồ xe):
+   ```json
+   {
+     "mapVersion": 1,
+     "layerId": "layer-amr-seer",
+     "bindings": [
+       { "locationId": "PORT-HANDOVER-01", "vendorStationId": "LM1" },
+       { "locationId": "AMR-STN-04", "vendorStationId": "LM17" }
+     ]
+   }
+   ```
+3. Đặt đúng `SEER_BINDINGS_FILE`, `SEER_MAP_VERSION` và `SEER_LAYER_ID` khớp với file trên. Nếu `mapVersion` hoặc `layerId` sai lệch, adapter từ chối nạp bản mới và giữ bản gần nhất hợp lệ trong `SEER_BINDINGS_CACHE_FILE` (hoặc từ chối mọi lệnh `MOVE` nếu chưa có bản hợp lệ).
+4. Chính sách bền trạng thái của `adapter-seer` (`SEER_STATE_FILE`):
+   - Ghi trước (write-ahead + `fsync`) `commandId` với trạng thái `UNKNOWN` **trước** khi gửi lệnh chuyển động `3051`; nếu đứt kết nối/chết tiến trình giữa chừng, gửi lại cùng `commandId` sẽ bị từ chối kèm lý do `UNKNOWN` thay vì phát trùng nhiệm vụ.
+   - Danh sách `commandId` đã xử lý được giới hạn theo kích thước và thời gian lưu (`SEER_MAX_SEEN_COMMANDS`, mặc định `512`; `SEER_SEEN_CMD_TTL_HOURS`, mặc định `24`).
+   - File trạng thái thiếu hoặc hỏng sẽ khởi động ở trạng thái chốt E-Stop mềm (`6004`, **không** phải dừng khẩn cấp phần cứng đạt chuẩn an toàn SIL/PLe) cho tới khi nhận lệnh `RESUME` tường minh và đọc lại `1012` xác nhận không còn `emergency`/`driver_emc`.
+   - Khi khởi động lại hoặc nối lại lúc xe đang chạy nhiệm vụ, adapter chỉ đọc `1110`/`1100`, báo trung thực `stopped=false` và không tự phát lệnh chuyển động hay dừng ngầm.
 
 Hướng dẫn chi tiết cho dev: [docs/10-repo-structure-and-dev-guide.md](./docs/10-repo-structure-and-dev-guide.md).
 

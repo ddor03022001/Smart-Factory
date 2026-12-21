@@ -26,10 +26,11 @@ type fakeTransport struct {
 	cancelCalls int
 	stopCalls   int
 	softCalls   []bool
-	taskCalls   int
-	emCalls     int
-	moveErr     error
-	statusErr   error
+	taskCalls     int
+	emCalls       int
+	moveErr       error
+	statusErr     error
+	onPureFixed   func(target string) error
 }
 
 func newFakeTransport() *fakeTransport {
@@ -113,6 +114,14 @@ func (f *fakeTransport) TaskStatus(context.Context) (TaskStatusResp, error) {
 }
 
 func (f *fakeTransport) PureFixedPath(_ context.Context, _, target string) error {
+	f.mu.Lock()
+	hook := f.onPureFixed
+	f.mu.Unlock()
+	if hook != nil {
+		if err := hook(target); err != nil {
+			return err
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if !f.connected {
@@ -345,5 +354,134 @@ func TestAdapterStoppedStrictRuleStaleTelemetryAndReconnectQueries1110(t *testin
 	}
 	if len(tr.moveCalls) != 0 {
 		t.Fatalf("reconnect must NOT auto-resend motion: %v", tr.moveCalls)
+	}
+}
+
+func TestAdapterWriteAheadCommandPersistedBeforeSendAndMarksUnknownOnDisconnect(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	bindings, _ := NewStaticBindings(map[string]string{"LOC-A": "LM1", "LOC-B": "LM17"})
+	tr := newFakeTransport()
+	ad := testAdapter(t, tr, statePath, bindings)
+	ctx := context.Background()
+	ad.PollOnce(ctx)
+	if err := ad.Execute(ctx, canonical.Command{CommandID: "r0", DeviceID: "VAMR-001", Type: canonical.CmdResume}); err != nil {
+		t.Fatalf("RESUME: %v", err)
+	}
+
+	// Hook verifies commandId is ALREADY synced on disk as UNKNOWN BEFORE PureFixedPath returns,
+	// and simulates a mid-dispatch TCP drop so delivery is uncertain.
+	sawWALOnDisk := false
+	tr.onPureFixed = func(target string) error {
+		reloaded, err := OpenStateStore(statePath)
+		if err != nil {
+			t.Errorf("reload state during 3051 dispatch: %v", err)
+			return ErrDisconnected
+		}
+		entry, ok := reloaded.HasCommand("cmd-wal-drop")
+		if ok && entry.Outcome == OutcomeUnknown && entry.TargetStation == target {
+			sawWALOnDisk = true
+		}
+		return ErrDisconnected
+	}
+
+	err := ad.Execute(ctx, canonical.Command{
+		CommandID: "cmd-wal-drop",
+		DeviceID:  "VAMR-001",
+		Type:      canonical.CmdMove,
+		Params:    map[string]any{"locationId": "LOC-B"},
+	})
+	if !errors.Is(err, ErrCommandDeliveryUnknown) {
+		t.Fatalf("mid-dispatch drop err = %v, want ErrCommandDeliveryUnknown", err)
+	}
+	if !sawWALOnDisk {
+		t.Fatal("expected commandId to be persisted as OutcomeUnknown BEFORE sending 3051")
+	}
+
+	// Restart adapter from the same state file: re-submitting cmd-wal-drop must NEVER send a second 3051
+	// and must surface ErrCommandDeliveryUnknown + ErrDuplicateCommand.
+	tr.onPureFixed = nil
+	ad2 := testAdapter(t, tr, statePath, bindings)
+	ad2.PollOnce(ctx)
+	err = ad2.Execute(ctx, canonical.Command{
+		CommandID: "cmd-wal-drop",
+		DeviceID:  "VAMR-001",
+		Type:      canonical.CmdMove,
+		Params:    map[string]any{"locationId": "LOC-B"},
+	})
+	if !errors.Is(err, ErrCommandDeliveryUnknown) || !errors.Is(err, ErrDuplicateCommand) {
+		t.Fatalf("retry after unknown delivery err = %v, want ErrCommandDeliveryUnknown + ErrDuplicateCommand", err)
+	}
+	if len(tr.moveCalls) != 0 {
+		t.Fatalf("retry blindly dispatched 3051: moveCalls=%v", tr.moveCalls)
+	}
+
+	// Explicit robot rejection (non-zero ret_code) records OutcomeRejected (not UNKNOWN).
+	tr.mu.Lock()
+	tr.moveErr = &RobotError{ReqID: ReqPureFixedPath, RetCode: 40011, ErrMsg: "unreachable"}
+	tr.mu.Unlock()
+	if err := ad2.Execute(ctx, canonical.Command{
+		CommandID: "cmd-rejected",
+		DeviceID:  "VAMR-001",
+		Type:      canonical.CmdMove,
+		Params:    map[string]any{"locationId": "LOC-B"},
+	}); err == nil {
+		t.Fatal("expected robot rejection")
+	}
+	reloaded, err := OpenStateStore(statePath)
+	if err != nil {
+		t.Fatalf("reopen state: %v", err)
+	}
+	if entry, ok := reloaded.HasCommand("cmd-rejected"); !ok || entry.Outcome != OutcomeRejected {
+		t.Fatalf("rejected entry = %+v (ok=%v), want OutcomeRejected", entry, ok)
+	}
+}
+
+func TestAdapterRestartWhileRobotRunningReportsStoppedFalseAndIssuesZeroCommands(t *testing.T) {
+	dir := t.TempDir()
+	bindings, _ := NewStaticBindings(map[string]string{"LOC-A": "LM1", "LOC-B": "LM17"})
+	ctx := context.Background()
+
+	// Prepare a valid unlatched state file from an earlier run.
+	unlatchedPath := filepath.Join(dir, "unlatched.json")
+	stInit, _ := OpenStateStore(unlatchedPath)
+	if err := stInit.SetSoftEStopLatched(false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Robot is actively executing a mission while the adapter restarts!
+	tr := newFakeTransport()
+	tr.status.TaskStatus = TaskStatusRunning
+	tr.status.TargetID = "LM17"
+	tr.status.IsStop = false
+	tr.status.VX = 0.65
+	tr.taskStatus.Package.TaskStatusList = []TaskStatusItem{{TaskID: "nav_running", Status: TaskStatusRunning}}
+
+	// Case A: Restart with unlatched state file -> honest Stopped=false, Status=BUSY, ZERO commands sent.
+	adUnlatched := testAdapter(t, tr, unlatchedPath, bindings)
+	adUnlatched.PollOnce(ctx)
+	snap := adUnlatched.Snapshot()
+	if snap.Stopped || snap.Status != canonical.StatusBusy || snap.JobState != "RUNNING" {
+		t.Fatalf("unlatched restart snapshot = %+v, want Stopped=false Status=BUSY JobState=RUNNING", snap)
+	}
+	if len(tr.moveCalls) != 0 || tr.stopCalls != 0 || tr.cancelCalls != 0 || tr.pauseCalls != 0 || len(tr.softCalls) != 0 {
+		t.Fatalf("restart must issue ZERO commands: moves=%v stop=%d cancel=%d pause=%d soft=%v",
+			tr.moveCalls, tr.stopCalls, tr.cancelCalls, tr.pauseCalls, tr.softCalls)
+	}
+
+	// Case B: Restart with missing/latched state file -> still honest Stopped=false, latched, ZERO auto-commands!
+	missingPath := filepath.Join(dir, "missing.json")
+	adLatched := testAdapter(t, tr, missingPath, bindings)
+	adLatched.PollOnce(ctx)
+	snapLatched := adLatched.Snapshot()
+	if snapLatched.Stopped {
+		t.Fatalf("latched restart while robot moving MUST report Stopped=false, got %+v", snapLatched)
+	}
+	if !adLatched.state.SoftEStopLatched() {
+		t.Fatal("missing state file must remain latched")
+	}
+	if len(tr.moveCalls) != 0 || tr.stopCalls != 0 || tr.cancelCalls != 0 || tr.pauseCalls != 0 || len(tr.softCalls) != 0 {
+		t.Fatalf("latched restart must issue ZERO auto-commands: moves=%v stop=%d cancel=%d pause=%d soft=%v",
+			tr.moveCalls, tr.stopCalls, tr.cancelCalls, tr.pauseCalls, tr.softCalls)
 	}
 }

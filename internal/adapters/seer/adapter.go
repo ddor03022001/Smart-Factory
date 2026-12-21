@@ -26,6 +26,10 @@ const (
 var (
 	// ErrDuplicateCommand is returned when a previously processed commandId is re-submitted.
 	ErrDuplicateCommand = errors.New("seer: duplicate commandId already processed")
+	// ErrCommandDeliveryUnknown indicates the adapter crashed, timed out, or lost TCP
+	// after write-ahead recording a motion commandId and before receiving the robot's reply.
+	// Operators/core must inspect robot task status (1110) rather than resending the same commandId.
+	ErrCommandDeliveryUnknown = errors.New("seer: command delivery to robot uncertain (UNKNOWN)")
 )
 
 // AdapterConfig configures one SEER AMR canonical adapter instance.
@@ -207,12 +211,12 @@ func (a *Adapter) syncOnConnect(ctx context.Context) {
 	a.wasConnected = true
 	a.mu.Unlock()
 
-	// 2. Soft E-Stop latch NEVER auto-clears on reconnect; re-assert 6004(true) if latched.
+	// 2. Reconnect is strictly read-only: NEVER auto-issue motion or control commands when
+	//    reconnecting to a running robot. Soft E-Stop latch remains latched in the adapter
+	//    (blocking new MOVE commands until explicit RESUME) and Snapshot() reports Stopped=false
+	//    honestly if the robot is currently moving.
 	if a.state.SoftEStopLatched() {
-		a.log.Warn("SEER connected while software E-Stop is latched (NOT safety-rated hardware E-Stop); awaiting explicit RESUME")
-		if err := a.client.SoftEmergency(ctx, true); err != nil {
-			a.log.Warn("failed to re-assert SEER soft_emc(6004) on reconnect", "err", err)
-		}
+		a.log.Warn("SEER connected while software E-Stop is latched (NOT safety-rated hardware E-Stop); no command auto-issued, awaiting explicit RESUME")
 	}
 }
 
@@ -404,9 +408,14 @@ func (a *Adapter) execMove(ctx context.Context, cmd canonical.Command) error {
 	a.mu.Unlock()
 	a.recordStatus(st)
 
-	// Durable idempotency check: never send a second mission for an already processed commandId.
+	// Durable idempotency check BEFORE sending motion: never create a second mission.
 	if prev, dup := a.state.HasCommand(cmd.CommandID); dup {
-		return fmt.Errorf("%w: %s (target=%s, robotTaskStatus=%d)", ErrDuplicateCommand, prev.CommandID, prev.TargetStation, st.TaskStatus)
+		if prev.Outcome == OutcomeUnknown {
+			return fmt.Errorf("%w: %w: %s (target=%s, robotTaskStatus=%d)",
+				ErrCommandDeliveryUnknown, ErrDuplicateCommand, prev.CommandID, prev.TargetStation, st.TaskStatus)
+		}
+		return fmt.Errorf("%w: %s (outcome=%s, target=%s, robotTaskStatus=%d)",
+			ErrDuplicateCommand, prev.CommandID, prev.Outcome, prev.TargetStation, st.TaskStatus)
 	}
 
 	// Verify hardware & software E-Stop flags via 1012 before dispatching motion.
@@ -421,16 +430,26 @@ func (a *Adapter) execMove(ctx context.Context, cmd canonical.Command) error {
 		return fmt.Errorf("seer: robot already has active task (task_status=%d target=%q)", st.TaskStatus, st.TargetID)
 	}
 
-	if err := a.client.PureFixedPath(ctx, "SELF_POSITION", stationID); err != nil {
-		return err
+	// Write-ahead persistence BEFORE sending 3051: records OutcomeUnknown with fsync so a
+	// crash/disconnect mid-dispatch never causes a blind duplicate retry after restart.
+	if err := a.state.RecordPending(cmd.CommandID, string(cmd.Type), stationID); err != nil {
+		return fmt.Errorf("seer: persist pending commandId before MOVE: %w", err)
 	}
-	if err := a.state.RecordCommand(SeenCommand{
-		CommandID:     cmd.CommandID,
-		Type:          string(cmd.Type),
-		TargetStation: stationID,
-		RecordedAt:    a.now().UTC(),
-	}); err != nil {
-		a.log.Error("failed to persist accepted commandId", "commandId", cmd.CommandID, "err", err)
+
+	if err := a.client.PureFixedPath(ctx, "SELF_POSITION", stationID); err != nil {
+		var robotErr *RobotError
+		if errors.As(err, &robotErr) {
+			// Robot explicitly rejected the request -> delivery outcome is known (REJECTED).
+			if setErr := a.state.SetCommandOutcome(cmd.CommandID, OutcomeRejected); setErr != nil {
+				a.log.Error("failed to mark rejected commandId", "commandId", cmd.CommandID, "err", setErr)
+			}
+			return err
+		}
+		// Transport error/timeout/disconnect -> leave persisted state as OutcomeUnknown!
+		return fmt.Errorf("%w: %v", ErrCommandDeliveryUnknown, err)
+	}
+	if err := a.state.SetCommandOutcome(cmd.CommandID, OutcomeAccepted); err != nil {
+		a.log.Error("failed to mark accepted commandId", "commandId", cmd.CommandID, "err", err)
 	}
 	if st2, err := a.client.StatusAll1(ctx); err == nil {
 		a.recordStatus(st2)
@@ -474,6 +493,9 @@ func (a *Adapter) Snapshot() canonical.Telemetry {
 	// Strict Stopped rule: ONLY true when connected, fresh, robot reports is_stop=true AND speed==0.
 	confirmedStopped := connected && hasSnap && !stale && snap.IsStop && isZeroVelocity(snap)
 	t.Stopped = confirmedStopped
+	if stale {
+		t.Stale = true
+	}
 
 	switch {
 	case !connected:

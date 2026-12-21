@@ -65,12 +65,20 @@ func main() {
 	}
 
 	// 2. Open durable state file (missing or corrupt starts fail-safe latched pending explicit RESUME).
-	state, err := seer.OpenStateStore(seerCfg.StateFile)
+	state, err := seer.OpenStateStoreWithOptions(seerCfg.StateFile, seer.StateOptions{
+		MaxSeen: seerCfg.MaxSeenCommands,
+		TTL:     seerCfg.SeenCommandTTL,
+	})
 	if err != nil {
 		log.Warn("SEER adapter starting in fail-safe soft E-Stop latched state (NOT safety-rated hardware E-Stop); explicit RESUME required",
 			"stateFile", seerCfg.StateFile, "err", err)
 	} else {
-		log.Info("loaded SEER durable state", "stateFile", seerCfg.StateFile, "softEstopLatched", state.SoftEStopLatched())
+		log.Info("loaded SEER durable state",
+			"stateFile", seerCfg.StateFile,
+			"softEstopLatched", state.SoftEStopLatched(),
+			"maxSeenCommands", seerCfg.MaxSeenCommands,
+			"seenCmdTTL", seerCfg.SeenCommandTTL.String(),
+		)
 	}
 
 	// 3. Build SEER 5-port TCP client (1 robot per adapter instance, all ports from env).
