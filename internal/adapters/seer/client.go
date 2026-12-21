@@ -51,9 +51,10 @@ type ClientConfig struct {
 	WriteTimeout    time.Duration
 	BackoffMin      time.Duration
 	BackoffMax      time.Duration
-	MaxBodyBytes    uint32
-	PreemptControl  bool // opt-in: default false (never silently preempts control)
-	PreemptNickName string
+	MaxBodyBytes        uint32
+	DisablePriorityConn bool // false (default): dedicated socket on NavigationPort for 3001/3003; true (SEER_PRIORITY_CONN=false): single socket
+	PreemptControl      bool // opt-in: default false (never silently preempts control)
+	PreemptNickName     string
 }
 
 // Validate verifies required host and non-zero ports and applies safe timing defaults.
@@ -158,17 +159,20 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 			backoff: cfg.BackoffMin,
 		}
 	}
+	channels := map[Channel]*channelConn{
+		ChanStatus:     mk(ChanStatus, cfg.StatusPort),
+		ChanControl:    mk(ChanControl, cfg.ControlPort),
+		ChanNavigation: mk(ChanNavigation, cfg.NavigationPort),
+		ChanConfig:     mk(ChanConfig, cfg.ConfigPort),
+		ChanOther:      mk(ChanOther, cfg.OtherPort),
+	}
+	if !cfg.DisablePriorityConn {
+		channels[ChanNavigationPriority] = mk(ChanNavigationPriority, cfg.NavigationPort)
+	}
 	return &Client{
-		cfg: cfg,
-		channels: map[Channel]*channelConn{
-			ChanStatus:             mk(ChanStatus, cfg.StatusPort),
-			ChanControl:            mk(ChanControl, cfg.ControlPort),
-			ChanNavigation:         mk(ChanNavigation, cfg.NavigationPort),
-			ChanNavigationPriority: mk(ChanNavigationPriority, cfg.NavigationPort),
-			ChanConfig:             mk(ChanConfig, cfg.ConfigPort),
-			ChanOther:              mk(ChanOther, cfg.OtherPort),
-		},
-		now: time.Now,
+		cfg:      cfg,
+		channels: channels,
+		now:      time.Now,
 	}, nil
 }
 
@@ -187,7 +191,11 @@ func (c *Client) IsConnected() bool {
 // Connect dials all required channels for this robot. If PreemptControl is explicitly
 // enabled in config, it also requests control lock (4005) on the Config channel.
 func (c *Client) Connect(ctx context.Context) error {
-	order := []Channel{ChanStatus, ChanControl, ChanNavigation, ChanNavigationPriority, ChanOther}
+	order := []Channel{ChanStatus, ChanControl, ChanNavigation}
+	if !c.cfg.DisablePriorityConn {
+		order = append(order, ChanNavigationPriority)
+	}
+	order = append(order, ChanOther)
 	if c.cfg.PreemptControl {
 		order = append(order, ChanConfig)
 	}
@@ -290,10 +298,18 @@ func (c *Client) PureFixedPath(ctx context.Context, sourceID, targetStationID st
 	return checkBaseResp(ReqPureFixedPath, body)
 }
 
+func (c *Client) navPriorityChannel() Channel {
+	if c.cfg.DisablePriorityConn {
+		return ChanNavigation
+	}
+	return ChanNavigationPriority
+}
+
 // PauseNavigation sends ReqPauseNavigation (3001) on the dedicated priority Navigation
-// connection so it is never blocked by a pending 3051 request.
+// connection when enabled (default), or falls back to the single Navigation connection
+// when DisablePriorityConn (SEER_PRIORITY_CONN=false) is set.
 func (c *Client) PauseNavigation(ctx context.Context) error {
-	body, err := c.call(ctx, ChanNavigationPriority, ReqPauseNavigation, nil, true)
+	body, err := c.call(ctx, c.navPriorityChannel(), ReqPauseNavigation, nil, true)
 	if err != nil {
 		return err
 	}
@@ -310,9 +326,10 @@ func (c *Client) ResumeNavigation(ctx context.Context) error {
 }
 
 // CancelNavigation sends ReqCancelNavigate (3003) on the dedicated priority Navigation
-// connection so it is never blocked by a pending 3051 request.
+// connection when enabled (default), or falls back to the single Navigation connection
+// when DisablePriorityConn (SEER_PRIORITY_CONN=false) is set.
 func (c *Client) CancelNavigation(ctx context.Context) error {
-	body, err := c.call(ctx, ChanNavigationPriority, ReqCancelNavigate, nil, true)
+	body, err := c.call(ctx, c.navPriorityChannel(), ReqCancelNavigate, nil, true)
 	if err != nil {
 		return err
 	}

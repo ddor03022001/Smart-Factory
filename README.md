@@ -241,10 +241,18 @@ go test -tags integration -v -run TestSEERAMR ./test/integration/...  # tự kh�
    ```
 3. Đặt đúng `SEER_BINDINGS_FILE`, `SEER_MAP_VERSION` và `SEER_LAYER_ID` khớp với file trên. Nếu `mapVersion` hoặc `layerId` sai lệch, adapter từ chối nạp bản mới và giữ bản gần nhất hợp lệ trong `SEER_BINDINGS_CACHE_FILE` (hoặc từ chối mọi lệnh `MOVE` nếu chưa có bản hợp lệ).
 4. Chính sách bền trạng thái của `adapter-seer` (`SEER_STATE_FILE`):
-   - Ghi trước (write-ahead + `fsync`) `commandId` với trạng thái `UNKNOWN` **trước** khi gửi lệnh chuyển động `3051`; nếu đứt kết nối/chết tiến trình giữa chừng, gửi lại cùng `commandId` sẽ bị từ chối kèm lý do `UNKNOWN` thay vì phát trùng nhiệm vụ.
+   - Ghi trước (write-ahead + `fsync`) `commandId` với trạng thái `UNKNOWN` **trước** khi gửi lệnh chuyển động `3051`; khi còn lệnh `UNKNOWN` chưa đối chiếu được qua `1110`, adapter **từ chối mọi lệnh `MOVE` mới**, liên tục đọc `1110` để đối chiếu và phát cảnh báo `COMMAND_DELIVERY_UNKNOWN` (`status=ERROR`, `jobState=UNKNOWN`) lên Core (chỉ tự chốt sang `ACCEPTED` khi `1110` xác nhận xe đang chạy đúng trạm đích, hoặc giải tỏa bằng lệnh `CANCEL`/`STOP` tường minh trong khi vẫn giữ `commandId` cũ để chống gửi trùng).
    - Danh sách `commandId` đã xử lý được giới hạn theo kích thước và thời gian lưu (`SEER_MAX_SEEN_COMMANDS`, mặc định `512`; `SEER_SEEN_CMD_TTL_HOURS`, mặc định `24`).
    - File trạng thái thiếu hoặc hỏng sẽ khởi động ở trạng thái chốt E-Stop mềm (`6004`, **không** phải dừng khẩn cấp phần cứng đạt chuẩn an toàn SIL/PLe) cho tới khi nhận lệnh `RESUME` tường minh và đọc lại `1012` xác nhận không còn `emergency`/`driver_emc`.
    - Khi khởi động lại hoặc nối lại lúc xe đang chạy nhiệm vụ, adapter chỉ đọc `1110`/`1100`, báo trung thực `stopped=false` và không tự phát lệnh chuyển động hay dừng ngầm.
+   - Kênh ưu tiên riêng trên cổng điều hướng (`19206` cho `3001`/`3003`) mặc định bật (`SEER_PRIORITY_CONN=true`); đặt `SEER_PRIORITY_CONN=false` để gom về một kết nối duy nhất nếu xe thật giới hạn số kết nối mỗi cổng.
+
+#### Danh sách điểm cần đối chiếu khi đấu nối với xe AMR SEER thật
+
+- **Mã lỗi `ret_code`**: đối chiếu bảng mã `ret_code` thực tế trên firmware xe thật (không chỉ các mã của simulator như `40001`, `40011`) đối với lệnh điều hướng `3051`, tạm dừng/hủy `3001`/`3003`, dừng khẩn mềm `6004` và phản hồi `1100`/`1012`/`1110`.
+- **Giới hạn số kết nối mỗi cổng**: kiểm tra số kết nối TCP đồng thời tối đa mà bộ điều khiển xe thật cho phép trên từng cổng (nhất là cổng điều hướng `19206` đang dùng 2 socket khi `SEER_PRIORITY_CONN=true`); nếu bộ điều khiển chỉ nhận 1 kết nối/cổng thì đặt `SEER_PRIORITY_CONN=false`.
+- **Quyền điều khiển `4005`**: xác minh cơ chế `current_lock` khi chạy chung với Roboshop hoặc hệ điều phối khác, chỉ bật `SEER_PREEMPT_CONTROL=true` (kèm `SEER_PREEMPT_NICKNAME`) khi đã chốt quy trình vận hành để tránh giành quyền ngầm lúc đang lái tay.
+- **Lỗi khi hai trạm không có đường**: thử gửi `3051` giữa hai trạm không liên thông hoặc bị khóa tuyến trên bản đồ thật để đối chiếu chính xác `ret_code`, `err_msg`, mã `task_status` (`FAILED = 5`) và dữ liệu trả về từ `1110`.
 
 Hướng dẫn chi tiết cho dev: [docs/10-repo-structure-and-dev-guide.md](./docs/10-repo-structure-and-dev-guide.md).
 

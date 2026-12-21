@@ -167,6 +167,17 @@ func (r *fakeSEERRobot) SetIdle() {
 	r.taskStatus.Package.TaskStatusList = nil
 }
 
+func (r *fakeSEERRobot) SetRunningMission(target string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.status.TaskStatus = seer.TaskStatusRunning
+	r.status.TargetID = target
+	r.status.IsStop = false
+	r.status.VX = 0.65
+	r.taskStatus.Package.TargetName = target
+	r.taskStatus.Package.TaskStatusList = []seer.TaskStatusItem{{TaskID: "nav-reconcile", Status: seer.TaskStatusRunning}}
+}
+
 func (r *fakeSEERRobot) counts() (moves, pauses, resumes, cancels, stops, softs int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -777,4 +788,65 @@ func TestSEERRepeatedReconnectsNoConnectionOrGoroutineLeak(t *testing.T) {
 	testutil.Eventually(t, 2*time.Second, func() bool {
 		return runtime.NumGoroutine() <= baseGoroutines+4
 	}, "goroutine count returns to baseline without leaks")
+}
+
+func TestSEERUnknownBlocksNewMoveAlertsCoreAndReconcilesVia1110(t *testing.T) {
+	robot := startFakeSEERRobot(t)
+	hub := membus.NewHub()
+	reg := registry.New()
+	if err := reg.Watch(hub.Connect(nil)); err != nil {
+		t.Fatal(err)
+	}
+	srv := newHTTPServer(t, api.New(site, reg, hub.Connect(nil)))
+
+	ref := canonical.DeviceRef{Site: site, Zone: zone, Class: "amr", ID: "VAMR-001"}
+	bindings, _ := seer.NewStaticBindings(map[string]string{
+		"PORT-HANDOVER-01": "LM1",
+		"AMR-STN-04":       "LM17",
+	})
+	// Pre-seed durable state with an unresolved UNKNOWN command (simulating crash mid-3051).
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	stInit, _ := seer.OpenStateStore(statePath)
+	if err := stInit.SetSoftEStopLatched(false); err != nil {
+		t.Fatal(err)
+	}
+	if err := stInit.RecordPending("cmd-crashed-mid-3051", string(canonical.CmdMove), "LM17"); err != nil {
+		t.Fatal(err)
+	}
+
+	acks := testutil.Collect(t, hub.Connect(nil), ref.Topic(canonical.KindAck))
+	startSEERAdapterOnHub(t, hub, ref, robot.clientConfig(), statePath, bindings, 20*time.Millisecond, time.Second, 20*time.Millisecond)
+
+	// 1. Core registry immediately receives UNKNOWN alert in telemetry while robot 1110 is idle/ambiguous.
+	testutil.Eventually(t, 2*time.Second, func() bool {
+		d, ok := reg.Get(ref.ID)
+		return ok && d.Online && d.Telemetry != nil &&
+			d.Telemetry.Status == canonical.StatusError &&
+			d.Telemetry.ErrorCode == "COMMAND_DELIVERY_UNKNOWN" &&
+			d.Telemetry.JobState == "UNKNOWN"
+	}, "Core receives COMMAND_DELIVERY_UNKNOWN alert")
+
+	// 2. Any new MOVE through REST API is rejected with UNKNOWN reason and recorded in Core events (0 robot moves!).
+	code, cmdID := postCommandJSON(t, srv.URL, ref.ID, `{"type":"MOVE","params":{"locationId":"PORT-HANDOVER-01"}}`)
+	if code != http.StatusAccepted {
+		t.Fatalf("POST MOVE code = %d", code)
+	}
+	ack := waitAckByID(t, acks, cmdID)
+	if ack.Accepted || !strings.Contains(ack.Reason, "UNKNOWN") {
+		t.Fatalf("new MOVE while UNKNOWN ack = %+v, want rejected UNKNOWN", ack)
+	}
+	if moves, _, _, _, _, _ := robot.counts(); moves != 0 {
+		t.Fatalf("robot moveCount = %d, want 0 while UNKNOWN unresolved", moves)
+	}
+
+	// 3. Once robot 1110 confirms LM17 is actively executing, adapter reconciles UNKNOWN -> ACCEPTED and Core alert clears!
+	robot.SetRunningMission("LM17")
+	testutil.Eventually(t, 2*time.Second, func() bool {
+		d, ok := reg.Get(ref.ID)
+		return ok && d.Telemetry != nil &&
+			d.Telemetry.Status == canonical.StatusBusy &&
+			d.Telemetry.ErrorCode == "" &&
+			d.Telemetry.JobState == "RUNNING" &&
+			!d.Telemetry.Stopped
+	}, "1110 confirms LM17 running and clears UNKNOWN alert on Core")
 }

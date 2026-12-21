@@ -74,6 +74,10 @@ func LoadEnvConfig() (EnvConfig, error) {
 	if err != nil {
 		return EnvConfig{}, err
 	}
+	priorityConn, err := envBool("SEER_PRIORITY_CONN", true)
+	if err != nil {
+		return EnvConfig{}, err
+	}
 	pollInterval, err := envDurationMS("SEER_POLL_INTERVAL_MS", int(DefaultPollInterval/time.Millisecond))
 	if err != nil {
 		return EnvConfig{}, err
@@ -108,9 +112,10 @@ func LoadEnvConfig() (EnvConfig, error) {
 			WriteTimeout:    writeTimeout,
 			BackoffMin:      backoffMin,
 			BackoffMax:      backoffMax,
-			MaxBodyBytes:    uint32(maxBody),
-			PreemptControl:  preempt,
-			PreemptNickName: envStr("SEER_PREEMPT_NICKNAME", "smartfactory-adapter-seer"),
+			MaxBodyBytes:        uint32(maxBody),
+			DisablePriorityConn: !priorityConn,
+			PreemptControl:      preempt,
+			PreemptNickName:     envStr("SEER_PREEMPT_NICKNAME", "smartfactory-adapter-seer"),
 		},
 		PollInterval:    pollInterval,
 		StaleAfter:      staleAfter,

@@ -186,6 +186,17 @@ func (a *Adapter) PollOnce(ctx context.Context) {
 		return
 	}
 	a.recordStatus(st)
+
+	// If an unresolved UNKNOWN command exists, query 1110 (TaskStatus) to reconcile.
+	if _, hasUnk := a.state.PendingUnknown(); hasUnk {
+		if ts, err := a.client.TaskStatus(ctx); err == nil {
+			a.mu.Lock()
+			a.lastTask = ts
+			a.hasTask = true
+			a.mu.Unlock()
+			a.reconcileUnknown(ts, st)
+		}
+	}
 }
 
 func (a *Adapter) syncOnConnect(ctx context.Context) {
@@ -211,6 +222,9 @@ func (a *Adapter) syncOnConnect(ctx context.Context) {
 	a.wasConnected = true
 	a.mu.Unlock()
 
+	// Reconcile any unresolved write-ahead UNKNOWN command against 1110 before allowing new MOVE.
+	a.reconcileUnknown(ts, st)
+
 	// 2. Reconnect is strictly read-only: NEVER auto-issue motion or control commands when
 	//    reconnecting to a running robot. Soft E-Stop latch remains latched in the adapter
 	//    (blocking new MOVE commands until explicit RESUME) and Snapshot() reports Stopped=false
@@ -218,6 +232,34 @@ func (a *Adapter) syncOnConnect(ctx context.Context) {
 	if a.state.SoftEStopLatched() {
 		a.log.Warn("SEER connected while software E-Stop is latched (NOT safety-rated hardware E-Stop); no command auto-issued, awaiting explicit RESUME")
 	}
+}
+
+// reconcileUnknown cross-checks any unresolved OutcomeUnknown command against live 1110 TaskStatus.
+// Only when 1110 positively confirms the robot is actively executing that exact target station
+// does it promote UNKNOWN -> ACCEPTED. Otherwise UNKNOWN remains active, blocking all new MOVE
+// commands and surfacing a COMMAND_DELIVERY_UNKNOWN alert to Core until explicitly reconciled.
+func (a *Adapter) reconcileUnknown(ts TaskStatusResp, st StatusAll1) {
+	unk, hasUnk := a.state.PendingUnknown()
+	if !hasUnk {
+		return
+	}
+	matches1110 := ts.HasActiveTask() && unk.TargetStation != "" && ts.Package.TargetName == unk.TargetStation
+	matches1100 := isTaskBusy(st.TaskStatus) && unk.TargetStation != "" && st.TargetID == unk.TargetStation
+	if matches1110 || matches1100 {
+		if err := a.state.SetCommandOutcome(unk.CommandID, OutcomeAccepted); err != nil {
+			a.log.Error("failed to promote reconciled UNKNOWN commandId", "commandId", unk.CommandID, "err", err)
+			return
+		}
+		a.log.Info("reconciled UNKNOWN commandId via 1110 TaskStatus: robot is executing target station",
+			"commandId", unk.CommandID, "targetStation", unk.TargetStation, "taskStatus", st.TaskStatus)
+		return
+	}
+	a.log.Warn("unresolved UNKNOWN command remains after 1110 check; blocking new MOVE and alerting Core",
+		"commandId", unk.CommandID,
+		"targetStation", unk.TargetStation,
+		"robotTaskStatus", st.TaskStatus,
+		"robotTarget", ts.Package.TargetName,
+	)
 }
 
 func (a *Adapter) recordStatus(st StatusAll1) {
@@ -276,6 +318,9 @@ func (a *Adapter) execStop(ctx context.Context) error {
 	if err := a.client.StopRobot(ctx); err != nil {
 		return err
 	}
+	if err := a.state.ResolveAllUnknown(OutcomeReconciled); err != nil {
+		a.log.Error("failed to mark UNKNOWN commands reconciled after STOP", "err", err)
+	}
 	if st, err := a.client.StatusAll1(ctx); err == nil {
 		a.recordStatus(st)
 	}
@@ -288,6 +333,9 @@ func (a *Adapter) execCancel(ctx context.Context) error {
 	}
 	if err := a.client.CancelNavigation(ctx); err != nil {
 		return err
+	}
+	if err := a.state.ResolveAllUnknown(OutcomeReconciled); err != nil {
+		a.log.Error("failed to mark UNKNOWN commands reconciled after CANCEL", "err", err)
 	}
 	if st, err := a.client.StatusAll1(ctx); err == nil {
 		a.recordStatus(st)
@@ -408,6 +456,9 @@ func (a *Adapter) execMove(ctx context.Context, cmd canonical.Command) error {
 	a.mu.Unlock()
 	a.recordStatus(st)
 
+	// Reconcile any unresolved UNKNOWN command against 1110 before checking duplicates or new MOVE.
+	a.reconcileUnknown(ts, st)
+
 	// Durable idempotency check BEFORE sending motion: never create a second mission.
 	if prev, dup := a.state.HasCommand(cmd.CommandID); dup {
 		if prev.Outcome == OutcomeUnknown {
@@ -416,6 +467,12 @@ func (a *Adapter) execMove(ctx context.Context, cmd canonical.Command) error {
 		}
 		return fmt.Errorf("%w: %s (outcome=%s, target=%s, robotTaskStatus=%d)",
 			ErrDuplicateCommand, prev.CommandID, prev.Outcome, prev.TargetStation, st.TaskStatus)
+	}
+
+	// Safety gate: while ANY unresolved UNKNOWN command exists, reject ALL new MOVE commands!
+	if unk, hasUnk := a.state.PendingUnknown(); hasUnk {
+		return fmt.Errorf("%w: unresolved prior command %s (target=%s, robotTaskStatus=%d, robotTarget=%q); reconcile via 1110 or send explicit CANCEL/STOP before new MOVE",
+			ErrCommandDeliveryUnknown, unk.CommandID, unk.TargetStation, st.TaskStatus, ts.Package.TargetName)
 	}
 
 	// Verify hardware & software E-Stop flags via 1012 before dispatching motion.
@@ -463,6 +520,7 @@ func (a *Adapter) execMove(ctx context.Context, cmd canonical.Command) error {
 func (a *Adapter) Snapshot() canonical.Telemetry {
 	connected := a.client.IsConnected()
 	latched := a.state.SoftEStopLatched()
+	_, hasUnresolvedUnknown := a.state.PendingUnknown()
 
 	a.mu.Lock()
 	hasSnap, snap, lastPoll := a.hasSnap, a.snap, a.lastPollOK
@@ -538,6 +596,10 @@ func (a *Adapter) Snapshot() canonical.Telemetry {
 	case snap.Blocked:
 		t.Status = canonical.StatusError
 		t.ErrorCode = "ROBOT_BLOCKED"
+	case hasUnresolvedUnknown:
+		t.Status = canonical.StatusError
+		t.ErrorCode = "COMMAND_DELIVERY_UNKNOWN"
+		t.JobState = "UNKNOWN"
 	case isTaskBusy(snap.TaskStatus) || !isZeroVelocity(snap):
 		t.Status = canonical.StatusBusy
 	default:

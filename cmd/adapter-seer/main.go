@@ -128,6 +128,7 @@ func main() {
 		"host", seerCfg.Client.Host,
 		"pollMs", seerCfg.PollInterval.Milliseconds(),
 		"staleAfterMs", seerCfg.StaleAfter.Milliseconds(),
+		"priorityConn", !seerCfg.Client.DisablePriorityConn,
 		"preemptControl", seerCfg.Client.PreemptControl,
 	)
 	if err := runner.Run(ctx); err != nil {

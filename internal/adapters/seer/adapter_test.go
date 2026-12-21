@@ -398,11 +398,16 @@ func TestAdapterWriteAheadCommandPersistedBeforeSendAndMarksUnknownOnDisconnect(
 		t.Fatal("expected commandId to be persisted as OutcomeUnknown BEFORE sending 3051")
 	}
 
-	// Restart adapter from the same state file: re-submitting cmd-wal-drop must NEVER send a second 3051
-	// and must surface ErrCommandDeliveryUnknown + ErrDuplicateCommand.
+	// Restart adapter from the same state file while robot is IDLE (ambiguous):
+	// 1) Snapshot MUST surface UNKNOWN alert to Core (Status=ERROR, ErrorCode=COMMAND_DELIVERY_UNKNOWN).
+	// 2) Re-submitting cmd-wal-drop MUST NOT send 3051 and returns ErrCommandDeliveryUnknown + ErrDuplicateCommand.
+	// 3) Submitting ANY NEW MOVE (different commandId & target) MUST ALSO be rejected with ErrCommandDeliveryUnknown after reading 1110!
 	tr.onPureFixed = nil
 	ad2 := testAdapter(t, tr, statePath, bindings)
 	ad2.PollOnce(ctx)
+	if snap := ad2.Snapshot(); snap.Status != canonical.StatusError || snap.ErrorCode != "COMMAND_DELIVERY_UNKNOWN" || snap.JobState != "UNKNOWN" {
+		t.Fatalf("unresolved UNKNOWN snapshot = %+v, want Status=ERROR ErrorCode=COMMAND_DELIVERY_UNKNOWN JobState=UNKNOWN", snap)
+	}
 	err = ad2.Execute(ctx, canonical.Command{
 		CommandID: "cmd-wal-drop",
 		DeviceID:  "VAMR-001",
@@ -412,8 +417,38 @@ func TestAdapterWriteAheadCommandPersistedBeforeSendAndMarksUnknownOnDisconnect(
 	if !errors.Is(err, ErrCommandDeliveryUnknown) || !errors.Is(err, ErrDuplicateCommand) {
 		t.Fatalf("retry after unknown delivery err = %v, want ErrCommandDeliveryUnknown + ErrDuplicateCommand", err)
 	}
+	taskCallsBefore := tr.taskCalls
+	err = ad2.Execute(ctx, canonical.Command{
+		CommandID: "cmd-brand-new-while-unknown",
+		DeviceID:  "VAMR-001",
+		Type:      canonical.CmdMove,
+		Params:    map[string]any{"locationId": "LOC-A"},
+	})
+	if !errors.Is(err, ErrCommandDeliveryUnknown) {
+		t.Fatalf("new MOVE while UNKNOWN unresolved err = %v, want ErrCommandDeliveryUnknown", err)
+	}
+	if tr.taskCalls <= taskCallsBefore {
+		t.Fatal("expected 1110 TaskStatus query before rejecting new MOVE")
+	}
 	if len(tr.moveCalls) != 0 {
-		t.Fatalf("retry blindly dispatched 3051: moveCalls=%v", tr.moveCalls)
+		t.Fatalf("new/retry MOVE blindly dispatched 3051: moveCalls=%v", tr.moveCalls)
+	}
+
+	// Explicit CANCEL reconciles ambiguous idle UNKNOWN so new commands can proceed,
+	// while retaining cmd-wal-drop in duplicate history.
+	if err := ad2.Execute(ctx, canonical.Command{CommandID: "cancel-reconcile", DeviceID: "VAMR-001", Type: canonical.CmdCancel}); err != nil {
+		t.Fatalf("CANCEL to reconcile UNKNOWN: %v", err)
+	}
+	if snap := ad2.Snapshot(); snap.ErrorCode == "COMMAND_DELIVERY_UNKNOWN" {
+		t.Fatalf("UNKNOWN alert should clear after explicit CANCEL: %+v", snap)
+	}
+	if err := ad2.Execute(ctx, canonical.Command{
+		CommandID: "cmd-wal-drop",
+		DeviceID:  "VAMR-001",
+		Type:      canonical.CmdMove,
+		Params:    map[string]any{"locationId": "LOC-B"},
+	}); !errors.Is(err, ErrDuplicateCommand) {
+		t.Fatalf("re-submitting reconciled old commandId err = %v, want ErrDuplicateCommand", err)
 	}
 
 	// Explicit robot rejection (non-zero ret_code) records OutcomeRejected (not UNKNOWN).
@@ -434,6 +469,42 @@ func TestAdapterWriteAheadCommandPersistedBeforeSendAndMarksUnknownOnDisconnect(
 	}
 	if entry, ok := reloaded.HasCommand("cmd-rejected"); !ok || entry.Outcome != OutcomeRejected {
 		t.Fatalf("rejected entry = %+v (ok=%v), want OutcomeRejected", entry, ok)
+	}
+}
+
+func TestAdapterReconcilesUnknownAutomaticallyWhen1110ConfirmsRunningTarget(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	stInit, _ := OpenStateStore(statePath)
+	if err := stInit.SetSoftEStopLatched(false); err != nil {
+		t.Fatal(err)
+	}
+	if err := stInit.RecordPending("cmd-uncertain-17", string(canonical.CmdMove), "LM17"); err != nil {
+		t.Fatal(err)
+	}
+
+	bindings, _ := NewStaticBindings(map[string]string{"LOC-A": "LM1", "LOC-B": "LM17"})
+	tr := newFakeTransport()
+	// Robot actually received 3051 and 1110 confirms active navigation to LM17!
+	tr.status.TaskStatus = TaskStatusRunning
+	tr.status.TargetID = "LM17"
+	tr.status.IsStop = false
+	tr.status.VX = 0.5
+	tr.taskStatus.Package.TargetName = "LM17"
+	tr.taskStatus.Package.TaskStatusList = []TaskStatusItem{{TaskID: "nav-17", Status: TaskStatusRunning}}
+
+	ad := testAdapter(t, tr, statePath, bindings)
+	ad.PollOnce(context.Background())
+
+	if _, hasUnk := ad.state.PendingUnknown(); hasUnk {
+		t.Fatal("expected UNKNOWN to reconcile to ACCEPTED once 1110 confirms LM17 is running")
+	}
+	entry, ok := ad.state.HasCommand("cmd-uncertain-17")
+	if !ok || entry.Outcome != OutcomeAccepted {
+		t.Fatalf("reconciled entry = %+v (ok=%v), want OutcomeAccepted", entry, ok)
+	}
+	if snap := ad.Snapshot(); snap.Status != canonical.StatusBusy || snap.ErrorCode != "" || snap.Stopped {
+		t.Fatalf("snapshot after 1110 reconciliation = %+v, want Status=BUSY ErrorCode='' Stopped=false", snap)
 	}
 }
 

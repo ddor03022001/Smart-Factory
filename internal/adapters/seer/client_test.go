@@ -426,3 +426,73 @@ func TestClientRedialsIdleAuxiliaryChannelAfterStatusDrop(t *testing.T) {
 		t.Fatalf("navCalls = %d, want 1", navCalls.Load())
 	}
 }
+
+func TestClientSingleNavConnectionWhenPriorityConnDisabled(t *testing.T) {
+	// Verify env parsing of SEER_PRIORITY_CONN (default true, false disables separate socket).
+	t.Setenv("SEER_PRIORITY_CONN", "")
+	envDef, err := LoadEnvConfig()
+	if err != nil || envDef.Client.DisablePriorityConn {
+		t.Fatalf("default SEER_PRIORITY_CONN -> DisablePriorityConn=%v err=%v, want false", envDef.Client.DisablePriorityConn, err)
+	}
+	t.Setenv("SEER_PRIORITY_CONN", "false")
+	envSingle, err := LoadEnvConfig()
+	if err != nil || !envSingle.Client.DisablePriorityConn {
+		t.Fatalf("SEER_PRIORITY_CONN=false -> DisablePriorityConn=%v err=%v, want true", envSingle.Client.DisablePriorityConn, err)
+	}
+
+	var navReqCount atomic.Int32
+	navPort := startFakePort(t, func(conn net.Conn, req Frame) {
+		navReqCount.Add(1)
+		writeJSONResp(conn, req, BaseResp{RetCode: 0})
+	})
+	okPort := func() *fakeSEERPort {
+		return startFakePort(t, func(conn net.Conn, req Frame) {
+			writeJSONResp(conn, req, BaseResp{RetCode: 0})
+		})
+	}
+	statusPort, controlPort, cfgPort, otherPort := okPort(), okPort(), okPort(), okPort()
+
+	cli, err := NewClient(ClientConfig{
+		Host:                "127.0.0.1",
+		StatusPort:          statusPort.port,
+		ControlPort:         controlPort.port,
+		NavigationPort:      navPort.port,
+		ConfigPort:          cfgPort.port,
+		OtherPort:           otherPort.port,
+		ReadTimeout:         500 * time.Millisecond,
+		WriteTimeout:        500 * time.Millisecond,
+		DisablePriorityConn: envSingle.Client.DisablePriorityConn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	ctx := context.Background()
+	if err := cli.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	// Run normal (3051, 3002) AND priority (3001, 3003) navigation commands.
+	if err := cli.PureFixedPath(ctx, "SELF_POSITION", "LM17"); err != nil {
+		t.Fatalf("3051: %v", err)
+	}
+	if err := cli.PauseNavigation(ctx); err != nil {
+		t.Fatalf("3001: %v", err)
+	}
+	if err := cli.ResumeNavigation(ctx); err != nil {
+		t.Fatalf("3002: %v", err)
+	}
+	if err := cli.CancelNavigation(ctx); err != nil {
+		t.Fatalf("3003: %v", err)
+	}
+
+	navPort.mu.Lock()
+	acceptedConns := len(navPort.conns)
+	navPort.mu.Unlock()
+	if acceptedConns != 1 {
+		t.Fatalf("NavigationPort accepted %d TCP connections with SEER_PRIORITY_CONN=false, want exactly 1", acceptedConns)
+	}
+	if navReqCount.Load() != 4 {
+		t.Fatalf("navReqCount = %d, want 4", navReqCount.Load())
+	}
+}

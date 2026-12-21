@@ -37,9 +37,10 @@ var (
 type CommandOutcome string
 
 const (
-	OutcomeUnknown  CommandOutcome = "UNKNOWN"
-	OutcomeAccepted CommandOutcome = "ACCEPTED"
-	OutcomeRejected CommandOutcome = "REJECTED"
+	OutcomeUnknown    CommandOutcome = "UNKNOWN"
+	OutcomeAccepted   CommandOutcome = "ACCEPTED"
+	OutcomeRejected   CommandOutcome = "REJECTED"
+	OutcomeReconciled CommandOutcome = "RECONCILED"
 )
 
 // SeenCommand records one commandId persisted across restarts for idempotency.
@@ -157,6 +158,42 @@ func (s *StateStore) HasCommand(commandID string) (SeenCommand, bool) {
 	s.pruneLocked()
 	entry, ok := s.seenByID[commandID]
 	return entry, ok
+}
+
+// PendingUnknown returns the latest unresolved OutcomeUnknown command, if any.
+// While an unresolved UNKNOWN command exists, new MOVE commands must be rejected
+// until reconciled via 1110 (TaskStatus) or explicitly cleared by CANCEL/STOP.
+func (s *StateStore) PendingUnknown() (SeenCommand, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneLocked()
+	for i := len(s.seenOrder) - 1; i >= 0; i-- {
+		if s.seenOrder[i].Outcome == OutcomeUnknown {
+			return s.seenOrder[i], true
+		}
+	}
+	return SeenCommand{}, false
+}
+
+// ResolveAllUnknown transitions all unresolved OutcomeUnknown entries to outcome
+// (e.g. OutcomeReconciled after explicit operator CANCEL/STOP) while keeping
+// their commandIds retained for duplicate protection, and atomically syncs to disk.
+func (s *StateStore) ResolveAllUnknown(outcome CommandOutcome) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed := false
+	for i := range s.seenOrder {
+		if s.seenOrder[i].Outcome == OutcomeUnknown {
+			s.seenOrder[i].Outcome = outcome
+			s.seenByID[s.seenOrder[i].CommandID] = s.seenOrder[i]
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	s.pruneLocked()
+	return s.persistLocked()
 }
 
 // RecordPending writes commandID with OutcomeUnknown atomically (with fsync)
