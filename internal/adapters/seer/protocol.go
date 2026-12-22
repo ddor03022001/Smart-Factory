@@ -322,6 +322,20 @@ func (r TaskStatusResp) ActiveLegStatuses() []int {
 	return out
 }
 
+// ActiveTaskIDs returns the task_id values of all non-terminal task legs in 1110.
+func (r TaskStatusResp) ActiveTaskIDs() []string {
+	var out []string
+	for _, item := range r.Package.TaskStatusList {
+		if item.Status == 404 || IsTaskTerminal(item.Status) {
+			continue
+		}
+		if item.TaskID != "" {
+			out = append(out, item.TaskID)
+		}
+	}
+	return out
+}
+
 // HasActiveTask reports whether any task leg reported by 1110 is in a non-terminal state
 // (waiting, running, suspended, or unknown non-terminal status).
 func (r TaskStatusResp) HasActiveTask() bool {

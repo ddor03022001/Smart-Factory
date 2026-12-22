@@ -520,7 +520,8 @@ func TestSEERAMRLifecycleAndFaultInjection(t *testing.T) {
 		t.Fatalf("RESUME after driver_emc cleared rejected: %+v", ack)
 	}
 
-	// Physical emergency button while NOT latched in soft E-Stop -> HARDWARE_ESTOP & RESUME rejected!
+	// Physical emergency button while NOT latched in soft E-Stop -> HARDWARE_ESTOP, auto-latches internally,
+	// RESUME rejected while pressed, stays SOFT_ESTOP after release until explicit RESUME!
 	sim.postAdmin(t, "/sim/api/faults/emergency", `{"emergency": true}`)
 	testutil.Eventually(t, 3*time.Second, func() bool {
 		d, _ := reg.Get(ref.ID)
@@ -532,8 +533,15 @@ func TestSEERAMRLifecycleAndFaultInjection(t *testing.T) {
 	sim.postAdmin(t, "/sim/api/faults/emergency", `{"emergency": false}`)
 	testutil.Eventually(t, 3*time.Second, func() bool {
 		d, _ := reg.Get(ref.ID)
+		return d.Telemetry != nil && d.Telemetry.Status == canonical.StatusEStop && d.Telemetry.ErrorCode == "SOFT_ESTOP"
+	}, "stays latched in SOFT_ESTOP after physical emergency cleared (never auto-IDLE)")
+	if ack := sendAndWaitAck(t, hub, ref, acks, canonical.Command{Type: canonical.CmdResume}); !ack.Accepted {
+		t.Fatalf("explicit RESUME after physical emergency cleared: %+v", ack)
+	}
+	testutil.Eventually(t, 3*time.Second, func() bool {
+		d, _ := reg.Get(ref.ID)
 		return d.Telemetry != nil && d.Telemetry.Status == canonical.StatusIdle
-	}, "returns to IDLE after physical emergency cleared")
+	}, "returns to IDLE only after explicit RESUME")
 }
 
 func TestSEERAMRRestartMidMissionCorruptStateAndDuplicateAcrossRestart(t *testing.T) {
@@ -866,4 +874,157 @@ func TestSEERAMRTaskStatusTransitionsAndDesyncFaultModes(t *testing.T) {
 	if ack.Accepted || !strings.Contains(ack.Reason, "1100:") || !strings.Contains(ack.Reason, "1110:") {
 		t.Fatalf("desync mode 2B (sticky) ack = %+v, want rejection containing both 1100 and 1110 states", ack)
 	}
+}
+
+func TestSEERAMRHardwareEStopLatchAndCancelBothSimulatorModes(t *testing.T) {
+	sim := startLiveSEERSim(t, 1.0)
+	hub := membus.NewHub()
+	reg := registry.New()
+	if err := reg.Watch(hub.Connect(nil)); err != nil {
+		t.Fatal(err)
+	}
+
+	ref := canonical.DeviceRef{Site: seerIntegSite, Zone: seerIntegZone, Class: "amr", ID: "VAMR-INTEG-05"}
+	bindings, _ := seer.NewStaticBindings(map[string]string{
+		"LOC-HOME": "LM1",
+		"LOC-FAR":  "LM17",
+		"LOC-MID":  "LM5",
+	})
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	acks := testutil.Collect(t, hub.Connect(nil), ref.Topic(canonical.KindAck))
+
+	h1 := startIntegAdapter(t, hub, ref, sim.clientConfig(), statePath, bindings, 30*time.Millisecond, 1500*time.Millisecond, 25*time.Millisecond)
+	testutil.Eventually(t, 3*time.Second, func() bool {
+		d, ok := reg.Get(ref.ID)
+		return ok && d.Online && d.Telemetry != nil
+	}, "adapter 1 online")
+	if ack := sendAndWaitAck(t, hub, ref, acks, canonical.Command{Type: canonical.CmdResume}); !ack.Accepted {
+		t.Fatalf("init RESUME: %+v", ack)
+	}
+	testutil.Eventually(t, 3*time.Second, func() bool {
+		d, _ := reg.Get(ref.ID)
+		return d.Telemetry != nil && d.Telemetry.Status == canonical.StatusIdle
+	}, "robot idle")
+
+	// === Mode 1: Harsh default simulator (cancel_task_on_hw_estop = false) ===
+	// (a) Idle unlatched -> driver_emc ON then OFF -> stays latched SOFT_ESTOP (NO 6004 sent!) -> RESUME accepted.
+	sim.postAdmin(t, "/sim/api/faults/emergency", `{"driver_emc": true}`)
+	testutil.Eventually(t, 3*time.Second, func() bool {
+		d, _ := reg.Get(ref.ID)
+		return d.Telemetry != nil && d.Telemetry.Status == canonical.StatusEStop && d.Telemetry.ErrorCode == "HARDWARE_ESTOP"
+	}, "(a) HARDWARE_ESTOP on driver_emc=true")
+	if st := sim.getState(t); st.State.SoftEmc {
+		t.Fatal("(a) adapter must NOT send 6004(true) when latching hardware E-Stop internally")
+	}
+
+	sim.postAdmin(t, "/sim/api/faults/emergency", `{"driver_emc": false}`)
+	testutil.Eventually(t, 3*time.Second, func() bool {
+		d, _ := reg.Get(ref.ID)
+		return d.Telemetry != nil && d.Telemetry.Status == canonical.StatusEStop && d.Telemetry.ErrorCode == "SOFT_ESTOP"
+	}, "(a) remains SOFT_ESTOP after driver_emc=false (never auto-IDLE)")
+	if ack := sendAndWaitAck(t, hub, ref, acks, canonical.Command{Type: canonical.CmdMove, Params: map[string]any{"locationId": "LOC-FAR"}}); ack.Accepted {
+		t.Fatalf("(a) MOVE accepted while latched after hardware E-Stop: %+v", ack)
+	}
+	if ack := sendAndWaitAck(t, hub, ref, acks, canonical.Command{Type: canonical.CmdResume}); !ack.Accepted {
+		t.Fatalf("(a) RESUME after driver_emc cleared: %+v", ack)
+	}
+	testutil.Eventually(t, 3*time.Second, func() bool {
+		d, _ := reg.Get(ref.ID)
+		return d.Telemetry != nil && d.Telemetry.Status == canonical.StatusIdle
+	}, "(a) IDLE after explicit RESUME")
+
+	// (c) Harsh mode: driver_emc ON then OFF mid-mission -> adapter cancels mission via 3003 -> mission NEVER resumes!
+	if ack := sendAndWaitAck(t, hub, ref, acks, canonical.Command{Type: canonical.CmdMove, Params: map[string]any{"locationId": "LOC-FAR"}}); !ack.Accepted {
+		t.Fatalf("(c) MOVE LM17: %+v", ack)
+	}
+	testutil.Eventually(t, 3*time.Second, func() bool {
+		d, _ := reg.Get(ref.ID)
+		return d.Telemetry != nil && d.Telemetry.JobState == "RUNNING" && !d.Telemetry.Stopped
+	}, "(c) robot driving before driver_emc")
+
+	sim.postAdmin(t, "/sim/api/faults/emergency", `{"driver_emc": true}`)
+	testutil.Eventually(t, 3*time.Second, func() bool {
+		st := sim.getState(t)
+		return st.State.TaskStatus == seer.TaskStatusCanceled
+	}, "(c) adapter cancels active mission via 3003 even in harsh simulator mode")
+
+	sim.postAdmin(t, "/sim/api/faults/emergency", `{"driver_emc": false}`)
+	testutil.Eventually(t, 3*time.Second, func() bool {
+		d, _ := reg.Get(ref.ID)
+		return d.Telemetry != nil && d.Telemetry.Status == canonical.StatusEStop && d.Telemetry.ErrorCode == "SOFT_ESTOP" && d.Telemetry.Stopped
+	}, "(c) stays stopped & SOFT_ESTOP after driver_emc=false; mission does not auto-resume")
+	if st := sim.getState(t); st.State.TaskStatus == seer.TaskStatusRunning {
+		t.Fatal("(c) mission unexpectedly resumed after hardware E-Stop cleared")
+	}
+
+	// (b) Restart adapter right after hardware E-Stop cleared -> stays latched SOFT_ESTOP & retains durable trace!
+	h1.stop(t)
+	h2 := startIntegAdapter(t, hub, ref, sim.clientConfig(), statePath, bindings, 30*time.Millisecond, 1500*time.Millisecond, 25*time.Millisecond)
+	testutil.Eventually(t, 3*time.Second, func() bool {
+		d, ok := reg.Get(ref.ID)
+		return ok && d.Online && d.Telemetry != nil && d.Telemetry.Status == canonical.StatusEStop && d.Telemetry.ErrorCode == "SOFT_ESTOP"
+	}, "(b) restarted adapter remains latched SOFT_ESTOP")
+	persisted, err := seer.OpenStateStore(statePath)
+	if err != nil {
+		t.Fatalf("reopen state file: %v", err)
+	}
+	if !persisted.HardwareEStopPending() || persisted.LastHardwareEStopAt() == nil || len(persisted.HardwareEStopEvents()) == 0 {
+		t.Fatalf("(b) durable hardware E-Stop trace missing after restart: pending=%v at=%v events=%+v",
+			persisted.HardwareEStopPending(), persisted.LastHardwareEStopAt(), persisted.HardwareEStopEvents())
+	}
+	if ack := sendAndWaitAck(t, hub, ref, acks, canonical.Command{Type: canonical.CmdResume}); !ack.Accepted {
+		t.Fatalf("(b) RESUME after restart: %+v", ack)
+	}
+	testutil.Eventually(t, 3*time.Second, func() bool {
+		d, _ := reg.Get(ref.ID)
+		return d.Telemetry != nil && d.Telemetry.Status == canonical.StatusIdle
+	}, "(b) IDLE after RESUME")
+
+	// (d) Flickering hardware E-Stop (briefly ON until adapter sees it, then immediately OFF) -> still latched!
+	sim.postAdmin(t, "/sim/api/faults/emergency", `{"driver_emc": true}`)
+	testutil.Eventually(t, 3*time.Second, func() bool {
+		d, _ := reg.Get(ref.ID)
+		return d.Telemetry != nil && d.Telemetry.ErrorCode == "HARDWARE_ESTOP"
+	}, "(d) adapter observes brief driver_emc pulse")
+	sim.postAdmin(t, "/sim/api/faults/emergency", `{"driver_emc": false}`)
+	testutil.Eventually(t, 3*time.Second, func() bool {
+		d, _ := reg.Get(ref.ID)
+		return d.Telemetry != nil && d.Telemetry.Status == canonical.StatusEStop && d.Telemetry.ErrorCode == "SOFT_ESTOP"
+	}, "(d) brief driver_emc pulse stays latched SOFT_ESTOP")
+	if ack := sendAndWaitAck(t, hub, ref, acks, canonical.Command{Type: canonical.CmdResume}); !ack.Accepted {
+		t.Fatalf("(d) RESUME after flicker: %+v", ack)
+	}
+	testutil.Eventually(t, 3*time.Second, func() bool {
+		d, _ := reg.Get(ref.ID)
+		return d.Telemetry != nil && d.Telemetry.Status == canonical.StatusIdle
+	}, "(d) IDLE after RESUME")
+
+	// === Mode 2: Optional auto-cancel simulator switch (cancel_task_on_hw_estop = true) ===
+	sim.postAdmin(t, "/sim/api/faults/hw-estop-policy", `{"cancel_task_on_hw_estop": true}`)
+	if ack := sendAndWaitAck(t, hub, ref, acks, canonical.Command{Type: canonical.CmdMove, Params: map[string]any{"locationId": "LOC-MID"}}); !ack.Accepted {
+		t.Fatalf("mode 2 MOVE: %+v", ack)
+	}
+	testutil.Eventually(t, 3*time.Second, func() bool {
+		d, _ := reg.Get(ref.ID)
+		return d.Telemetry != nil && d.Telemetry.JobState == "RUNNING"
+	}, "mode 2 robot running")
+
+	sim.postAdmin(t, "/sim/api/faults/emergency", `{"driver_emc": true}`)
+	testutil.Eventually(t, 3*time.Second, func() bool {
+		d, _ := reg.Get(ref.ID)
+		return d.Telemetry != nil && d.Telemetry.ErrorCode == "HARDWARE_ESTOP"
+	}, "mode 2 HARDWARE_ESTOP")
+
+	sim.postAdmin(t, "/sim/api/faults/emergency", `{"driver_emc": false}`)
+	testutil.Eventually(t, 3*time.Second, func() bool {
+		d, _ := reg.Get(ref.ID)
+		return d.Telemetry != nil && d.Telemetry.Status == canonical.StatusEStop && d.Telemetry.ErrorCode == "SOFT_ESTOP" && d.Telemetry.Stopped
+	}, "mode 2 stays latched SOFT_ESTOP & stopped after release")
+	if ack := sendAndWaitAck(t, hub, ref, acks, canonical.Command{Type: canonical.CmdResume}); !ack.Accepted {
+		t.Fatalf("mode 2 RESUME: %+v", ack)
+	}
+	if ack := sendAndWaitAck(t, hub, ref, acks, canonical.Command{Type: canonical.CmdMove, Params: map[string]any{"locationId": "LOC-FAR"}}); !ack.Accepted {
+		t.Fatalf("mode 2 new MOVE after RESUME: %+v", ack)
+	}
+	h2.stop(t)
 }

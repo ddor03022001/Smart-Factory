@@ -63,6 +63,7 @@ func NewServer(port int, engine *sim.Engine, tcpMgr *protocol.ServerManager) *Se
 	mux.HandleFunc("/sim/api/faults/alarm", s.handleFaultAlarm)
 	mux.HandleFunc("/sim/api/faults/motor", s.handleFaultMotor)
 	mux.HandleFunc("/sim/api/faults/task-desync", s.handleFaultTaskDesync)
+	mux.HandleFunc("/sim/api/faults/hw-estop-policy", s.handleFaultHWEStopPolicy)
 	mux.HandleFunc("/sim/api/obstacles", s.handleObstacles)
 	mux.HandleFunc("/sim/api/obstacles/", s.handleObstacleByID)
 	mux.HandleFunc("/sim/api/network", s.handleNetwork)
@@ -511,6 +512,30 @@ func (s *Server) handleFaultTaskDesync(w http.ResponseWriter, r *http.Request) {
 			"ok":                 true,
 			"desync_stop_legs":   req.DesyncStopLegs,
 			"sticky_active_legs": req.StickyActiveLegs,
+		})
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "GET or POST required")
+	}
+}
+
+func (s *Server) handleFaultHWEStopPolicy(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"cancel_task_on_hw_estop": s.engine.HardwareEStopCancelTask(),
+		})
+	case http.MethodPost:
+		var req struct {
+			CancelTaskOnHWEStop bool `json:"cancel_task_on_hw_estop"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.engine.SetHardwareEStopCancelTask(req.CancelTaskOnHWEStop)
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"ok":                      true,
+			"cancel_task_on_hw_estop": req.CancelTaskOnHWEStop,
 		})
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "GET or POST required")

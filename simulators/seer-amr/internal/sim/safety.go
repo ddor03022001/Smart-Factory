@@ -33,6 +33,23 @@ func (e *Engine) TaskDesyncFault() (desyncStopLegs, stickyActiveLegs bool) {
 	return e.desyncStopLegs, e.stickyActiveLegs
 }
 
+// SetHardwareEStopCancelTask controls whether hardware E-Stop (emergency / driver_emc)
+// automatically cancels the active navigation mission.
+// Default is false (harsh mode: robot only zeroes velocity while inhibited and would resume
+// driving when hardware E-Stop is released unless canceled by the adapter).
+func (e *Engine) SetHardwareEStopCancelTask(cancel bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.cancelOnHardwareEStop = cancel
+}
+
+// HardwareEStopCancelTask reports whether hardware E-Stop auto-cancels the active mission.
+func (e *Engine) HardwareEStopCancelTask() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.cancelOnHardwareEStop
+}
+
 // SetHardwareEmergency sets hardware emergency / driver_emc / electric flags (Admin Fault Injection).
 func (e *Engine) SetHardwareEmergency(emergency, driverEmc, electric *bool) {
 	e.mu.Lock()
@@ -48,6 +65,19 @@ func (e *Engine) SetHardwareEmergency(emergency, driverEmc, electric *bool) {
 	}
 	if e.emergency || e.driverEmc {
 		e.zeroVelocitiesLocked()
+		if e.cancelOnHardwareEStop {
+			e.mode = ModeIdle
+			e.activeRoute = nil
+			e.turningInPlace = false
+			e.nextCornerIdx = 0
+			if e.taskStatus == TaskStatusWaiting || e.taskStatus == TaskStatusRunning || e.taskStatus == TaskStatusSuspended {
+				e.taskStatus = TaskStatusCanceled
+				e.moveStatusInfo = "hw_estop_canceled"
+			}
+			if !e.desyncStopLegs {
+				e.cancelActiveTaskLegsLocked()
+			}
+		}
 	}
 }
 

@@ -16,6 +16,8 @@ const (
 	// DefaultSeenCommandTTL is the retention window for processed commandIds;
 	// entries older than this duration are pruned on load and before persisting.
 	DefaultSeenCommandTTL = 24 * time.Hour
+	// maxHardwareEStopEvents caps retained hardware E-Stop audit trace entries on disk.
+	maxHardwareEStopEvents = 64
 )
 
 var (
@@ -52,11 +54,26 @@ type SeenCommand struct {
 	RecordedAt    time.Time      `json:"recordedAt"`
 }
 
+// HardwareEStopEvent records one durable audit trace entry for hardware E-Stop
+// detection, clearance, or canceled navigation task, preserved across adapter restarts.
+type HardwareEStopEvent struct {
+	Event           string    `json:"event"` // "DETECTED" | "CLEARED" | "TASK_CANCELED"
+	Emergency       bool      `json:"emergency,omitempty"`
+	DriverEmc       bool      `json:"driverEmc,omitempty"`
+	CanceledTarget  string    `json:"canceledTarget,omitempty"`
+	CanceledTaskIDs []string  `json:"canceledTaskIds,omitempty"`
+	Timestamp       time.Time `json:"ts"`
+}
+
 // PersistedState is the JSON document atomically synced to disk by StateStore.
 type PersistedState struct {
-	SoftEStopLatched bool          `json:"softEstopLatched"`
-	SeenCommands     []SeenCommand `json:"seenCommands"`
-	UpdatedAt        time.Time     `json:"updatedAt"`
+	SoftEStopLatched       bool                 `json:"softEstopLatched"`
+	HardwareEStopPending   bool                 `json:"hardwareEstopPending,omitempty"`
+	LastHardwareEStopAt    *time.Time           `json:"lastHardwareEstopAt,omitempty"`
+	LastHardwareEStopClear *time.Time           `json:"lastHardwareEstopClear,omitempty"`
+	HardwareEStopEvents    []HardwareEStopEvent `json:"hardwareEstopEvents,omitempty"`
+	SeenCommands           []SeenCommand        `json:"seenCommands"`
+	UpdatedAt              time.Time            `json:"updatedAt"`
 }
 
 // StateOptions controls retention bounds and clock injection for StateStore.
@@ -66,18 +83,22 @@ type StateOptions struct {
 	Now     func() time.Time
 }
 
-// StateStore durably persists soft E-Stop latch state and processed commandIds
-// via atomic temp-file write + fsync + rename, bounded by max size and TTL.
+// StateStore durably persists soft E-Stop latch state, hardware E-Stop trace, and processed
+// commandIds via atomic temp-file write + fsync + rename, bounded by max size and TTL.
 type StateStore struct {
 	path    string
 	maxSeen int
 	ttl     time.Duration
 	now     func() time.Time
 
-	mu               sync.RWMutex
-	softEStopLatched bool
-	seenOrder        []SeenCommand
-	seenByID         map[string]SeenCommand
+	mu                     sync.RWMutex
+	softEStopLatched       bool
+	hardwareEStopPending   bool
+	lastHardwareEStopAt    *time.Time
+	lastHardwareEStopClear *time.Time
+	hwEvents               []HardwareEStopEvent
+	seenOrder              []SeenCommand
+	seenByID               map[string]SeenCommand
 }
 
 // OpenStateStore loads durable state from path using default size/TTL bounds.
@@ -121,6 +142,21 @@ func OpenStateStoreWithOptions(path string, opts StateOptions) (*StateStore, err
 		return st, fmt.Errorf("%w: corrupt JSON in %s: %v", ErrStateFallbackLatched, path, err)
 	}
 	st.softEStopLatched = doc.SoftEStopLatched
+	st.hardwareEStopPending = doc.HardwareEStopPending
+	if doc.LastHardwareEStopAt != nil {
+		t := *doc.LastHardwareEStopAt
+		st.lastHardwareEStopAt = &t
+	}
+	if doc.LastHardwareEStopClear != nil {
+		t := *doc.LastHardwareEStopClear
+		st.lastHardwareEStopClear = &t
+	}
+	if len(doc.HardwareEStopEvents) > 0 {
+		st.hwEvents = append([]HardwareEStopEvent(nil), doc.HardwareEStopEvents...)
+		if len(st.hwEvents) > maxHardwareEStopEvents {
+			st.hwEvents = st.hwEvents[len(st.hwEvents)-maxHardwareEStopEvents:]
+		}
+	}
 	for _, entry := range doc.SeenCommands {
 		if entry.CommandID == "" {
 			continue
@@ -147,8 +183,98 @@ func (s *StateStore) SetSoftEStopLatched(latched bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.softEStopLatched = latched
+	if !latched {
+		s.hardwareEStopPending = false
+	}
 	s.pruneLocked()
 	return s.persistLocked()
+}
+
+// RecordHardwareEStopDetected atomically latches internal E-Stop (without sending 6004)
+// and records a durable hardware E-Stop DETECTED trace entry on disk.
+func (s *StateStore) RecordHardwareEStopDetected(emergency, driverEmc bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now().UTC()
+	s.softEStopLatched = true
+	s.hardwareEStopPending = true
+	s.lastHardwareEStopAt = &now
+	s.appendHWEventLocked(HardwareEStopEvent{
+		Event:     "DETECTED",
+		Emergency: emergency,
+		DriverEmc: driverEmc,
+		Timestamp: now,
+	})
+	s.pruneLocked()
+	return s.persistLocked()
+}
+
+// RecordHardwareEStopTaskCanceled appends a durable TASK_CANCELED trace entry on disk.
+func (s *StateStore) RecordHardwareEStopTaskCanceled(target string, taskIDs []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now().UTC()
+	s.appendHWEventLocked(HardwareEStopEvent{
+		Event:           "TASK_CANCELED",
+		CanceledTarget:  target,
+		CanceledTaskIDs: append([]string(nil), taskIDs...),
+		Timestamp:       now,
+	})
+	s.pruneLocked()
+	return s.persistLocked()
+}
+
+// RecordHardwareEStopCleared appends a durable CLEARED trace entry on disk while
+// keeping SoftEStopLatched and HardwareEStopPending true until explicit RESUME.
+func (s *StateStore) RecordHardwareEStopCleared() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now().UTC()
+	s.lastHardwareEStopClear = &now
+	s.appendHWEventLocked(HardwareEStopEvent{
+		Event:     "CLEARED",
+		Timestamp: now,
+	})
+	s.pruneLocked()
+	return s.persistLocked()
+}
+
+// HardwareEStopPending reports whether a hardware E-Stop was observed and has not yet
+// been cleared by an explicit RESUME.
+func (s *StateStore) HardwareEStopPending() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.hardwareEStopPending
+}
+
+// LastHardwareEStopAt returns the UTC timestamp of the latest observed hardware E-Stop, if any.
+func (s *StateStore) LastHardwareEStopAt() *time.Time {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.lastHardwareEStopAt == nil {
+		return nil
+	}
+	cp := *s.lastHardwareEStopAt
+	return &cp
+}
+
+// HardwareEStopEvents returns a copy of the durable hardware E-Stop audit trace.
+func (s *StateStore) HardwareEStopEvents() []HardwareEStopEvent {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]HardwareEStopEvent, len(s.hwEvents))
+	for i, ev := range s.hwEvents {
+		ev.CanceledTaskIDs = append([]string(nil), ev.CanceledTaskIDs...)
+		out[i] = ev
+	}
+	return out
+}
+
+func (s *StateStore) appendHWEventLocked(ev HardwareEStopEvent) {
+	s.hwEvents = append(s.hwEvents, ev)
+	if len(s.hwEvents) > maxHardwareEStopEvents {
+		s.hwEvents = s.hwEvents[len(s.hwEvents)-maxHardwareEStopEvents:]
+	}
 }
 
 // HasCommand reports whether commandID is within the active retention window.
@@ -293,9 +419,13 @@ func (s *StateStore) persistLocked() error {
 		return nil
 	}
 	doc := PersistedState{
-		SoftEStopLatched: s.softEStopLatched,
-		SeenCommands:     append([]SeenCommand(nil), s.seenOrder...),
-		UpdatedAt:        s.now().UTC(),
+		SoftEStopLatched:       s.softEStopLatched,
+		HardwareEStopPending:   s.hardwareEStopPending,
+		LastHardwareEStopAt:    s.lastHardwareEStopAt,
+		LastHardwareEStopClear: s.lastHardwareEStopClear,
+		HardwareEStopEvents:    append([]HardwareEStopEvent(nil), s.hwEvents...),
+		SeenCommands:           append([]SeenCommand(nil), s.seenOrder...),
+		UpdatedAt:              s.now().UTC(),
 	}
 	return writeJSONAtomicSync(s.path, doc)
 }

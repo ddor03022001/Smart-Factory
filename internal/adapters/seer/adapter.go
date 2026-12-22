@@ -71,6 +71,7 @@ type Adapter struct {
 	em             EmergencyResp
 	lastEmOK       time.Time
 	lastEmAttempt  time.Time
+	hwEStopActive  bool
 	wasConnected   bool
 	hasOnlineState bool
 	lastOnline     bool
@@ -243,8 +244,12 @@ func (a *Adapter) PollOnce(ctx context.Context) {
 			a.log.Warn("SEER emergency status (1012) poll failed", "err", emErr)
 		}
 		a.recordStatusAndEmergency(st, em, emErr)
+		a.observeHardwareEStop(ctx, st, true, em, emErr == nil)
 	} else {
 		a.recordStatus(st)
+		if st.DriverEmc {
+			a.observeHardwareEStop(ctx, st, true, EmergencyResp{}, false)
+		}
 	}
 
 	// If an unresolved UNKNOWN command exists, query 1110 (TaskStatus) to reconcile.
@@ -298,15 +303,120 @@ func (a *Adapter) syncOnConnect(ctx context.Context) {
 	}
 	a.mu.Unlock()
 
+	// Observe hardware E-Stop state (auto-latches internally without sending 6004 and
+	// cancels any active mission so releasing physical E-Stop never auto-resumes driving).
+	a.observeHardwareEStop(ctx, st, true, em, emErr == nil)
+
 	// Reconcile any unresolved write-ahead UNKNOWN command against 1110 before allowing new MOVE.
 	a.reconcileUnknown(ts, st)
 
-	// 2. Reconnect is strictly read-only: NEVER auto-issue motion or control commands when
-	//    reconnecting to a running robot. Soft E-Stop latch remains latched in the adapter
-	//    (blocking new MOVE commands until explicit RESUME) and Snapshot() reports Stopped=false
-	//    honestly if the robot is currently moving.
+	// 2. Normal reconnect (no hardware E-Stop) is strictly read-only: NEVER auto-issue motion
+	//    or control commands when reconnecting to a running robot. Soft E-Stop latch remains
+	//    latched in the adapter (blocking new MOVE commands until explicit RESUME) and Snapshot()
+	//    reports Stopped=false honestly if the robot is currently moving.
 	if a.state.SoftEStopLatched() {
-		a.log.Warn("SEER connected while software E-Stop is latched (NOT safety-rated hardware E-Stop); no command auto-issued, awaiting explicit RESUME")
+		a.log.Warn("SEER connected while software E-Stop is latched (NOT safety-rated hardware E-Stop); no command auto-issued, awaiting explicit RESUME",
+			"hardwareEstopPending", a.state.HardwareEStopPending())
+	}
+}
+
+// observeHardwareEStop latches internal E-Stop (persisted to disk, WITHOUT sending 6004)
+// whenever hardware E-Stop (1012.emergency or driver_emc) is detected, cancels any active
+// mission via 3003 so releasing the button never auto-resumes driving, and logs + persists
+// DETECTED, TASK_CANCELED, and CLEARED trace events.
+func (a *Adapter) observeHardwareEStop(ctx context.Context, st StatusAll1, hasSt bool, em EmergencyResp, emValid bool) {
+	hwNow := (emValid && em.HardwareEStopActive()) || (hasSt && st.DriverEmc)
+
+	a.mu.Lock()
+	wasHW := a.hwEStopActive
+	if hwNow {
+		a.hwEStopActive = true
+	} else if emValid {
+		a.hwEStopActive = false
+	}
+	cachedTask, hasCachedTask := a.lastTask, a.hasTask
+	a.mu.Unlock()
+
+	if hwNow {
+		emFlag := emValid && em.Emergency
+		drvFlag := (emValid && em.DriverEmc) || (hasSt && st.DriverEmc)
+		if !wasHW || !a.state.SoftEStopLatched() || !a.state.HardwareEStopPending() {
+			if err := a.state.RecordHardwareEStopDetected(emFlag, drvFlag); err != nil {
+				a.log.Error("failed to persist hardware E-Stop internal latch", "err", err)
+			}
+			a.log.Info("SEER hardware E-Stop detected; internal E-Stop latched (no 6004 sent)",
+				"event", "HARDWARE_ESTOP_DETECTED",
+				"emergency", emFlag,
+				"driverEmc", drvFlag,
+			)
+		}
+
+		// If the robot still has an active/unfinished task while in hardware E-Stop,
+		// cancel it via 3003 so releasing the hardware button NEVER causes autonomous motion!
+		hasActive := (hasSt && isTaskBusy(st.TaskStatus)) || (hasCachedTask && cachedTask.HasActiveTask())
+		if !hasActive {
+			if ts, err := a.client.TaskStatus(ctx); err == nil {
+				a.mu.Lock()
+				a.lastTask = ts
+				a.hasTask = true
+				a.mu.Unlock()
+				cachedTask = ts
+				hasActive = ts.HasActiveTask()
+			}
+		} else if !hasCachedTask || !cachedTask.HasActiveTask() {
+			if ts, err := a.client.TaskStatus(ctx); err == nil {
+				a.mu.Lock()
+				a.lastTask = ts
+				a.hasTask = true
+				a.mu.Unlock()
+				cachedTask = ts
+			}
+		}
+
+		if hasActive {
+			target := cachedTask.Package.TargetName
+			if target == "" && hasSt {
+				target = st.TargetID
+			}
+			taskIDs := cachedTask.ActiveTaskIDs()
+			if err := a.client.CancelNavigation(ctx); err != nil {
+				a.log.Warn("SEER failed to cancel active task during hardware E-Stop (will re-check on RESUME)",
+					"target", target, "taskIds", taskIDs, "err", err)
+				return
+			}
+			if err := a.state.RecordHardwareEStopTaskCanceled(target, taskIDs); err != nil {
+				a.log.Error("failed to persist hardware E-Stop canceled task trace", "err", err)
+			}
+			a.log.Info("SEER canceled active task during hardware E-Stop",
+				"event", "HARDWARE_ESTOP_TASK_CANCELED",
+				"target", target,
+				"taskIds", taskIDs,
+			)
+			if ts2, err := a.client.TaskStatus(ctx); err == nil {
+				a.mu.Lock()
+				a.lastTask = ts2
+				a.hasTask = true
+				a.mu.Unlock()
+			}
+			if st2, err := a.client.StatusAll1(ctx); err == nil {
+				if em2, emErr2 := a.client.EmergencyStatus(ctx); emErr2 == nil {
+					a.recordStatusAndEmergency(st2, em2, nil)
+				} else {
+					a.recordStatus(st2)
+				}
+			}
+		}
+		return
+	}
+
+	if wasHW && emValid {
+		if err := a.state.RecordHardwareEStopCleared(); err != nil {
+			a.log.Error("failed to persist hardware E-Stop cleared trace", "err", err)
+		}
+		a.log.Info("SEER hardware E-Stop cleared on robot; keeping internal E-Stop latch until explicit RESUME",
+			"event", "HARDWARE_ESTOP_CLEARED",
+			"softEstopLatched", a.state.SoftEStopLatched(),
+		)
 	}
 }
 
@@ -541,40 +651,116 @@ func (a *Adapter) execResume(ctx context.Context) error {
 		return ErrDisconnected
 	}
 
-	// Always query 1012 (ReqEmergency) BEFORE allowing RESUME:
-	// - If 1012 fails, reject RESUME (emergency state unknown; never assume safe to clear).
-	// - If hardware E-Stop (emergency or driver_emc) is active, reject RESUME with clear reason
-	//   even when the adapter was not previously latched in software E-Stop!
+	// 1. Query fresh 1012 (ReqEmergency) first.
 	em, err := a.client.EmergencyStatus(ctx)
 	a.recordEmergency(em, err)
 	if err != nil {
 		return fmt.Errorf("seer: cannot verify emergency status (1012); RESUME rejected until 1012 succeeds: %w", err)
 	}
 	if em.HardwareEStopActive() {
+		a.observeHardwareEStop(ctx, StatusAll1{}, false, em, true)
 		return fmt.Errorf("seer: hardware emergency stop still active (1012: emergency=%v driver_emc=%v); clear physical E-Stop before RESUME", em.Emergency, em.DriverEmc)
 	}
 
 	if a.state.SoftEStopLatched() || em.SoftEmc {
-		// Release ONLY software E-Stop (6004 false), then re-query 1012 to confirm!
-		if err := a.client.SoftEmergency(ctx, false); err != nil {
-			return err
+		// Release controller 6004(false) only if robot soft_emc is actually active.
+		if em.SoftEmc {
+			if err := a.client.SoftEmergency(ctx, false); err != nil {
+				return err
+			}
 		}
-		em2, err := a.client.EmergencyStatus(ctx)
-		a.recordEmergency(em2, err)
+
+		// 2. Verify BOTH 1100 and 1110 are clear of unfinished tasks and is_stop==true before
+		//    releasing the latch; if any residual task remains (e.g. harsh robot after hardware
+		//    E-Stop release), send 3003 and re-read until both agree clean and stationary.
+		ts, err := a.client.TaskStatus(ctx)
 		if err != nil {
-			return fmt.Errorf("seer: verify emergency status (1012) after soft E-Stop release: %w", err)
+			return fmt.Errorf("seer: read task status (1110) before releasing E-Stop latch: %w", err)
 		}
-		if em2.HardwareEStopActive() {
-			return fmt.Errorf("seer: hardware emergency stop still active (1012: emergency=%v driver_emc=%v); clear physical E-Stop before RESUME", em2.Emergency, em2.DriverEmc)
+		st, err := a.client.StatusAll1(ctx)
+		if err != nil {
+			return fmt.Errorf("seer: read status (1100) before releasing E-Stop latch: %w", err)
 		}
-		if em2.SoftEmc {
+		a.mu.Lock()
+		a.lastTask = ts
+		a.hasTask = true
+		a.mu.Unlock()
+		a.recordStatus(st)
+
+		if isTaskBusy(st.TaskStatus) || ts.HasActiveTask() {
+			target := ts.Package.TargetName
+			if target == "" {
+				target = st.TargetID
+			}
+			taskIDs := ts.ActiveTaskIDs()
+			if err := a.client.CancelNavigation(ctx); err != nil {
+				return fmt.Errorf("seer: RESUME failed to cancel residual task via 3003 (1100: task_status=%d is_stop=%v target=%q; 1110: active_legs=%v): %w",
+					st.TaskStatus, st.IsStop, st.TargetID, ts.ActiveLegStatuses(), err)
+			}
+			if a.state.HardwareEStopPending() {
+				if err := a.state.RecordHardwareEStopTaskCanceled(target, taskIDs); err != nil {
+					a.log.Error("failed to persist RESUME canceled task trace", "err", err)
+				}
+			}
+			a.log.Info("SEER canceled residual task during RESUME",
+				"event", "HARDWARE_ESTOP_TASK_CANCELED",
+				"target", target,
+				"taskIds", taskIDs,
+			)
+			for i := 0; i < maxTaskCleanupReads; i++ {
+				if ctx.Err() != nil {
+					break
+				}
+				ts2, err := a.client.TaskStatus(ctx)
+				if err != nil {
+					return fmt.Errorf("seer: re-read 1110 during RESUME cleanup (1100: task_status=%d is_stop=%v; 1110: active_legs=%v): %w",
+						st.TaskStatus, st.IsStop, ts.ActiveLegStatuses(), err)
+				}
+				st2, err := a.client.StatusAll1(ctx)
+				if err != nil {
+					return fmt.Errorf("seer: re-read 1100 during RESUME cleanup (1100: task_status=%d is_stop=%v; 1110: active_legs=%v): %w",
+						st.TaskStatus, st.IsStop, ts2.ActiveLegStatuses(), err)
+				}
+				ts, st = ts2, st2
+				a.mu.Lock()
+				a.lastTask = ts
+				a.hasTask = true
+				a.mu.Unlock()
+				a.recordStatus(st)
+				if !ts.HasActiveTask() && !isTaskBusy(st.TaskStatus) && st.IsStop {
+					break
+				}
+			}
+		}
+		if ts.HasActiveTask() || isTaskBusy(st.TaskStatus) || !st.IsStop {
+			return fmt.Errorf("seer: cannot release E-Stop latch while robot has unfinished task or is moving (1100: task_status=%d is_stop=%v target=%q; 1110: active_legs=%v)",
+				st.TaskStatus, st.IsStop, st.TargetID, ts.ActiveLegStatuses())
+		}
+
+		// 3. Re-read FRESH 1012 RIGHT BEFORE releasing the durable latch (never rely on cached value).
+		emFinal, err := a.client.EmergencyStatus(ctx)
+		a.recordEmergency(emFinal, err)
+		if err != nil {
+			return fmt.Errorf("seer: verify fresh emergency status (1012) before releasing latch: %w", err)
+		}
+		if emFinal.HardwareEStopActive() {
+			a.observeHardwareEStop(ctx, st, true, emFinal, true)
+			return fmt.Errorf("seer: hardware emergency stop still active (1012: emergency=%v driver_emc=%v); clear physical E-Stop before RESUME", emFinal.Emergency, emFinal.DriverEmc)
+		}
+		if emFinal.SoftEmc {
 			return errors.New("seer: robot soft_emc remained active after 6004(false)")
 		}
+
+		// Observe hardware E-Stop clearance if this RESUME caught the transition before PollOnce.
+		a.observeHardwareEStop(ctx, st, true, emFinal, true)
+
 		if err := a.state.SetSoftEStopLatched(false); err != nil {
 			return fmt.Errorf("seer: persist E-Stop clear: %w", err)
 		}
-		if st, err := a.client.StatusAll1(ctx); err == nil {
-			a.recordStatusAndEmergency(st, em2, nil)
+		if stFinal, err := a.client.StatusAll1(ctx); err == nil {
+			a.recordStatusAndEmergency(stFinal, emFinal, nil)
+		} else {
+			a.recordStatusAndEmergency(st, emFinal, nil)
 		}
 		return nil
 	}
@@ -653,7 +839,11 @@ func (a *Adapter) execMove(ctx context.Context, cmd canonical.Command) error {
 	if err != nil {
 		return fmt.Errorf("seer: read emergency status (1012) before MOVE: %w", err)
 	}
-	if em.HardwareEStopActive() || em.SoftEmc {
+	if em.HardwareEStopActive() {
+		a.observeHardwareEStop(ctx, st, true, em, true)
+		return fmt.Errorf("seer: robot emergency stop active (emergency=%v driver_emc=%v soft_emc=%v)", em.Emergency, em.DriverEmc, em.SoftEmc)
+	}
+	if em.SoftEmc {
 		return fmt.Errorf("seer: robot emergency stop active (emergency=%v driver_emc=%v soft_emc=%v)", em.Emergency, em.DriverEmc, em.SoftEmc)
 	}
 	if isTaskBusy(st.TaskStatus) {

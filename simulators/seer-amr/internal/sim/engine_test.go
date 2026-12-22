@@ -286,3 +286,39 @@ func TestStopRobotSyncsTaskLegsAndTaskDesyncFault(t *testing.T) {
 		t.Fatalf("fault mode 2 CancelNavigation -> taskStatus=%d legs=%+v, want 6 and sticky leg=2", snap.TaskStatus, snap.TaskLegs)
 	}
 }
+
+func TestHardwareEStopHarshDefaultAndCancelPolicySwitch(t *testing.T) {
+	eng := newTestEngine(t)
+	tr := true
+	fa := false
+
+	// 1. Default harsh mode (cancelOnHardwareEStop=false): hardware E-Stop inhibits velocity
+	//    without canceling active task; releasing hardware E-Stop leaves TaskStatusRunning!
+	if err := eng.StartPureFixedPath("SELF_POSITION", "LM17"); err != nil {
+		t.Fatalf("StartPureFixedPath harsh: %v", err)
+	}
+	eng.SetHardwareEmergency(nil, &tr, nil)
+	eng.Step(0.02)
+	if s := eng.Snapshot(); !s.IsStop || s.TaskStatus != TaskStatusRunning {
+		t.Fatalf("harsh mode during hw E-Stop -> isStop=%v taskStatus=%d, want true and Running(2)", s.IsStop, s.TaskStatus)
+	}
+	eng.SetHardwareEmergency(nil, &fa, nil)
+	if s := eng.Snapshot(); s.TaskStatus != TaskStatusRunning {
+		t.Fatalf("harsh mode after hw E-Stop release -> taskStatus=%d, want Running(2)", s.TaskStatus)
+	}
+
+	// 2. Optional auto-cancel switch (cancelOnHardwareEStop=true): hardware E-Stop cancels active task & legs.
+	eng.SetHardwareEStopCancelTask(true)
+	eng.SetHardwareEmergency(nil, &tr, nil)
+	snap := eng.Snapshot()
+	if snap.TaskStatus != TaskStatusCanceled || len(snap.TaskLegs) == 0 || snap.TaskLegs[0].Status != TaskStatusCanceled {
+		t.Fatalf("auto-cancel mode hw E-Stop -> taskStatus=%d legs=%+v, want Canceled(6)", snap.TaskStatus, snap.TaskLegs)
+	}
+	eng.SetHardwareEmergency(nil, &fa, nil)
+	for i := 0; i < 20; i++ {
+		eng.Step(0.02)
+	}
+	if s := eng.Snapshot(); !s.IsStop || s.TaskStatus != TaskStatusCanceled {
+		t.Fatalf("auto-cancel mode after release -> isStop=%v taskStatus=%d, want true and Canceled(6)", s.IsStop, s.TaskStatus)
+	}
+}

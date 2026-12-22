@@ -70,10 +70,11 @@ type Engine struct {
 	targetPoint      []float64
 	finishedPath     []string
 	unfinishedPath   []string
-	moveStatusInfo   string
-	taskLegs         []TaskLegState
-	desyncStopLegs   bool // fault injection: StopRobot (2000) leaves taskLegs unchanged
-	stickyActiveLegs bool // fault injection: CancelNavigation (3003) leaves taskLegs active
+	moveStatusInfo        string
+	taskLegs              []TaskLegState
+	desyncStopLegs        bool // fault injection: StopRobot (2000) leaves taskLegs unchanged
+	stickyActiveLegs      bool // fault injection: CancelNavigation (3003) leaves taskLegs active
+	cancelOnHardwareEStop bool // optional switch (default false = harsh): auto-cancel task on hardware E-Stop
 
 	openLoopRemain  float64
 	rotRemain       float64

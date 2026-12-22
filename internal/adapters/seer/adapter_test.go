@@ -1049,15 +1049,21 @@ func TestAdapterEmergencyClassificationAll6CasesAndSlow1012Poll(t *testing.T) {
 		t.Fatalf("case 5b RESUME (unlatched + hard E-Stop) err = %v, want hardware emergency stop rejection", err)
 	}
 
-	// Clear physical emergency -> back to IDLE -> trigger soft E-Stop to test 1012 failure/expiry!
+	// Clear physical emergency -> stays latched in SOFT_ESTOP until explicit RESUME -> then IDLE!
 	tr.mu.Lock()
 	tr.emergency.Emergency = false
 	tr.status.Emergency = false
 	tr.mu.Unlock()
 	fakeNow = fakeNow.Add(1100 * time.Millisecond)
 	ad.PollOnce(ctx)
+	if snap := ad.Snapshot(); snap.Status != canonical.StatusEStop || snap.ErrorCode != "SOFT_ESTOP" {
+		t.Fatalf("after hardware E-Stop cleared must stay latched in SOFT_ESTOP: %+v", snap)
+	}
+	if err := ad.Execute(ctx, canonical.Command{CommandID: "r-after-hw-only", DeviceID: "VAMR-001", Type: canonical.CmdResume}); err != nil {
+		t.Fatalf("RESUME after hardware E-Stop cleared: %v", err)
+	}
 	if snap := ad.Snapshot(); snap.Status != canonical.StatusIdle {
-		t.Fatalf("expected IDLE after hardware E-Stop cleared: %+v", snap)
+		t.Fatalf("expected IDLE after explicit RESUME: %+v", snap)
 	}
 
 	// --- Case 4: 1012 read error OR expiry -> NEVER reports SOFT_ESTOP; reports ESTOP_STATUS_UNKNOWN & rejects RESUME ---
@@ -1090,5 +1096,247 @@ func TestAdapterEmergencyClassificationAll6CasesAndSlow1012Poll(t *testing.T) {
 	ad.mu.Unlock()
 	if snap := ad.Snapshot(); snap.ErrorCode != "ESTOP_STATUS_UNKNOWN" {
 		t.Fatalf("case 4b (1012 expired) snapshot = %+v, want ESTOP_STATUS_UNKNOWN (never SOFT_ESTOP)", snap)
+	}
+}
+
+func TestAdapterHardwareEStopAutoLatchRestartMidTaskFlickerAndStrictResume(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	bindings, _ := NewStaticBindings(map[string]string{"LOC-B": "LM7"})
+	tr := newFakeTransport()
+	capH := newSharedCaptureHandler()
+
+	st0, _ := OpenStateStore(statePath)
+	_ = st0.SetSoftEStopLatched(false)
+
+	makeAdapter := func(path string) *Adapter {
+		st, _ := OpenStateStore(path)
+		ad, err := NewAdapter(AdapterConfig{
+			Ref:                   canonical.DeviceRef{Site: "SITE01", Zone: "ZONE_A", Class: "amr", ID: "VAMR-001"},
+			PollInterval:          50 * time.Millisecond,
+			EmergencyPollInterval: 50 * time.Millisecond,
+			StaleAfter:            500 * time.Millisecond,
+		}, tr, bindings, st, slog.New(capH))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ad.Close() })
+		return ad
+	}
+
+	ad := makeAdapter(statePath)
+	ctx := context.Background()
+	ad.PollOnce(ctx)
+	if snap := ad.Snapshot(); snap.Status != canonical.StatusIdle {
+		t.Fatalf("initial snapshot = %+v, want IDLE", snap)
+	}
+
+	// --- (a) Hardware E-Stop ON then OFF while unlatched -> latches internally (NO 6004 sent!),
+	//         stays SOFT_ESTOP (never auto-IDLE), persists trace & logs, then RESUME succeeds ---
+	tr.mu.Lock()
+	tr.emergency.DriverEmc = true
+	tr.status.DriverEmc = true
+	tr.mu.Unlock()
+	ad.PollOnce(ctx)
+	if snap := ad.Snapshot(); snap.Status != canonical.StatusEStop || snap.ErrorCode != "HARDWARE_ESTOP" {
+		t.Fatalf("(a) during driver_emc=true snapshot = %+v, want HARDWARE_ESTOP", snap)
+	}
+	if len(tr.softCalls) != 0 {
+		t.Fatalf("(a) hardware E-Stop auto-latch must NOT send 6004: softCalls=%v", tr.softCalls)
+	}
+
+	tr.mu.Lock()
+	tr.emergency.DriverEmc = false
+	tr.status.DriverEmc = false
+	tr.mu.Unlock()
+	ad.PollOnce(ctx)
+	if snap := ad.Snapshot(); snap.Status != canonical.StatusEStop || snap.ErrorCode != "SOFT_ESTOP" {
+		t.Fatalf("(a) after driver_emc=false must stay SOFT_ESTOP (not IDLE): %+v", snap)
+	}
+
+	// Verify durable state trace & INFO logs for DETECTED + CLEARED.
+	reloaded, err := OpenStateStore(statePath)
+	if err != nil {
+		t.Fatalf("reopen state: %v", err)
+	}
+	if !reloaded.SoftEStopLatched() || !reloaded.HardwareEStopPending() || reloaded.LastHardwareEStopAt() == nil {
+		t.Fatalf("expected durable latch + hardware E-Stop pending trace, got latched=%v pending=%v at=%v",
+			reloaded.SoftEStopLatched(), reloaded.HardwareEStopPending(), reloaded.LastHardwareEStopAt())
+	}
+	var sawDetectedLog, sawClearedLog bool
+	for _, r := range capH.snapshot() {
+		if r.level == slog.LevelInfo && r.attrs["event"] == "HARDWARE_ESTOP_DETECTED" {
+			sawDetectedLog = true
+		}
+		if r.level == slog.LevelInfo && r.attrs["event"] == "HARDWARE_ESTOP_CLEARED" {
+			sawClearedLog = true
+		}
+	}
+	if !sawDetectedLog || !sawClearedLog {
+		t.Fatalf("expected INFO logs for DETECTED and CLEARED: detected=%v cleared=%v", sawDetectedLog, sawClearedLog)
+	}
+
+	// --- (b1) Restart adapter right AFTER hardware E-Stop cleared -> still latched & remembers trace ---
+	adAfterClear := makeAdapter(statePath)
+	adAfterClear.PollOnce(ctx)
+	if snap := adAfterClear.Snapshot(); snap.Status != canonical.StatusEStop || snap.ErrorCode != "SOFT_ESTOP" {
+		t.Fatalf("(b1) restart after hw clear snapshot = %+v, want SOFT_ESTOP", snap)
+	}
+	if !adAfterClear.state.HardwareEStopPending() || len(adAfterClear.state.HardwareEStopEvents()) < 2 {
+		t.Fatalf("(b1) durable hw E-Stop trace lost across restart: events=%+v", adAfterClear.state.HardwareEStopEvents())
+	}
+	if err := adAfterClear.Execute(ctx, canonical.Command{CommandID: "res-a", DeviceID: "VAMR-001", Type: canonical.CmdResume}); err != nil {
+		t.Fatalf("(a) RESUME after hw clear: %v", err)
+	}
+	if snap := adAfterClear.Snapshot(); snap.Status != canonical.StatusIdle {
+		t.Fatalf("(a) after RESUME snapshot = %+v, want IDLE", snap)
+	}
+	if len(tr.softCalls) != 0 {
+		t.Fatalf("internal latch RESUME should not send unnecessary 6004 when soft_emc=false: softCalls=%v", tr.softCalls)
+	}
+
+	// --- (b2) Restart adapter WHILE hardware E-Stop is active (starting from unlatched file) ---
+	tr.mu.Lock()
+	tr.emergency.Emergency = true
+	tr.status.Emergency = true
+	tr.mu.Unlock()
+	adDuringHW := makeAdapter(statePath)
+	adDuringHW.PollOnce(ctx)
+	if !adDuringHW.state.SoftEStopLatched() || !adDuringHW.state.HardwareEStopPending() {
+		t.Fatal("(b2) restart while hw E-Stop active must auto-latch durably")
+	}
+	tr.mu.Lock()
+	tr.emergency.Emergency = false
+	tr.status.Emergency = false
+	tr.mu.Unlock()
+	adDuringHW.PollOnce(ctx)
+	if snap := adDuringHW.Snapshot(); snap.ErrorCode != "SOFT_ESTOP" {
+		t.Fatalf("(b2) after clearing hw E-Stop must remain latched SOFT_ESTOP: %+v", snap)
+	}
+	_ = adDuringHW.Execute(ctx, canonical.Command{CommandID: "res-b2", DeviceID: "VAMR-001", Type: canonical.CmdResume})
+
+	// --- (c) Hardware E-Stop ON then OFF mid-mission -> cancels active mission via 3003,
+	//         logs + persists TASK_CANCELED, mission does NOT resume ---
+	capH.reset()
+	if err := adDuringHW.Execute(ctx, canonical.Command{CommandID: "m-c", DeviceID: "VAMR-001", Type: canonical.CmdMove, Params: map[string]any{"locationId": "LOC-B"}}); err != nil {
+		t.Fatalf("(c) MOVE: %v", err)
+	}
+	tr.mu.Lock()
+	cancelsBefore := tr.cancelCalls
+	tr.emergency.DriverEmc = true
+	tr.status.DriverEmc = true
+	tr.status.IsStop = true
+	tr.status.VX = 0
+	tr.mu.Unlock()
+	adDuringHW.PollOnce(ctx)
+
+	if tr.cancelCalls <= cancelsBefore {
+		t.Fatal("(c) expected adapter to send 3003 CancelNavigation when hardware E-Stop detected mid-mission")
+	}
+	var sawTaskCanceledLog bool
+	for _, r := range capH.snapshot() {
+		if r.level == slog.LevelInfo && r.attrs["event"] == "HARDWARE_ESTOP_TASK_CANCELED" {
+			sawTaskCanceledLog = true
+		}
+	}
+	if !sawTaskCanceledLog {
+		t.Fatalf("(c) expected INFO log for HARDWARE_ESTOP_TASK_CANCELED, got %+v", capH.snapshot())
+	}
+	reloadedC, _ := OpenStateStore(statePath)
+	foundCanceledTrace := false
+	for _, ev := range reloadedC.HardwareEStopEvents() {
+		if ev.Event == "TASK_CANCELED" && ev.CanceledTarget == "LM7" {
+			foundCanceledTrace = true
+		}
+	}
+	if !foundCanceledTrace {
+		t.Fatalf("(c) expected durable TASK_CANCELED trace for LM7, got %+v", reloadedC.HardwareEStopEvents())
+	}
+
+	// Release hardware E-Stop -> mission stays CANCELED (not RUNNING), adapter stays SOFT_ESTOP!
+	tr.mu.Lock()
+	tr.emergency.DriverEmc = false
+	tr.status.DriverEmc = false
+	tr.mu.Unlock()
+	adDuringHW.PollOnce(ctx)
+	if snap := adDuringHW.Snapshot(); snap.ErrorCode != "SOFT_ESTOP" || snap.JobState == "RUNNING" || !snap.Stopped {
+		t.Fatalf("(c) after hw release mid-task snapshot = %+v, want SOFT_ESTOP + not RUNNING + Stopped=true", snap)
+	}
+	_ = adDuringHW.Execute(ctx, canonical.Command{CommandID: "res-c", DeviceID: "VAMR-001", Type: canonical.CmdResume})
+
+	// --- (d) Flickering hardware E-Stop (ON for 1 poll, OFF immediately on next poll) still latches ---
+	tr.mu.Lock()
+	tr.emergency.DriverEmc = true
+	tr.status.DriverEmc = true
+	tr.mu.Unlock()
+	adDuringHW.PollOnce(ctx)
+	tr.mu.Lock()
+	tr.emergency.DriverEmc = false
+	tr.status.DriverEmc = false
+	tr.mu.Unlock()
+	adDuringHW.PollOnce(ctx)
+	if snap := adDuringHW.Snapshot(); snap.Status != canonical.StatusEStop || snap.ErrorCode != "SOFT_ESTOP" {
+		t.Fatalf("(d) flickering hw E-Stop must remain latched SOFT_ESTOP: %+v", snap)
+	}
+
+	// --- Strict RESUME checks: (1) cleans residual 1100/1110 task or rejects with both statuses;
+	//     (3) reads FRESH 1012 right before releasing latch ---
+	// First: sticky residual task -> RESUME MUST reject citing BOTH 1100 and 1110 and preserve latch!
+	tr.mu.Lock()
+	tr.status.TaskStatus = TaskStatusRunning
+	tr.status.TargetID = "LM7"
+	tr.status.IsStop = false
+	tr.taskStatus.Package.TaskStatusList = []TaskStatusItem{{TaskID: "sticky-res", Status: TaskStatusRunning}}
+	tr.onTaskRead = func() {
+		tr.mu.Lock()
+		tr.status.TaskStatus = TaskStatusRunning
+		tr.status.IsStop = false
+		tr.taskStatus.Package.TaskStatusList = []TaskStatusItem{{TaskID: "sticky-res", Status: TaskStatusRunning}}
+		tr.mu.Unlock()
+	}
+	tr.mu.Unlock()
+	err = adDuringHW.Execute(ctx, canonical.Command{CommandID: "res-sticky", DeviceID: "VAMR-001", Type: canonical.CmdResume})
+	if err == nil || !strings.Contains(err.Error(), "1100:") || !strings.Contains(err.Error(), "1110:") {
+		t.Fatalf("RESUME with uncleanable residual task err = %v, want rejection citing 1100 and 1110", err)
+	}
+	if !adDuringHW.state.SoftEStopLatched() {
+		t.Fatal("latch must remain set when RESUME cannot clear residual task")
+	}
+
+	// Second: cleanable residual task -> RESUME sends 3003, verifies 1100+1110 clean & is_stop=true,
+	// AND if fresh 1012 right before release reports driver_emc=true -> rejects RESUME & preserves latch!
+	tr.mu.Lock()
+	tr.onTaskRead = nil
+	tr.status.TaskStatus = TaskStatusRunning
+	tr.status.IsStop = false
+	tr.taskStatus.Package.TaskStatusList = []TaskStatusItem{{TaskID: "res-clean", Status: TaskStatusRunning}}
+	tr.onCancel = func(context.Context) error {
+		// Hardware E-Stop re-triggers RIGHT AFTER 3003 cleanup, before final 1012 read!
+		tr.mu.Lock()
+		tr.emergency.DriverEmc = true
+		tr.status.DriverEmc = true
+		tr.mu.Unlock()
+		return nil
+	}
+	tr.mu.Unlock()
+	err = adDuringHW.Execute(ctx, canonical.Command{CommandID: "res-fresh-1012-fail", DeviceID: "VAMR-001", Type: canonical.CmdResume})
+	if err == nil || !strings.Contains(err.Error(), "hardware emergency stop") {
+		t.Fatalf("RESUME when fresh pre-release 1012 detects hw E-Stop err = %v, want hardware E-Stop rejection", err)
+	}
+	if !adDuringHW.state.SoftEStopLatched() {
+		t.Fatal("latch must remain set when fresh 1012 right before release detects hardware E-Stop")
+	}
+
+	// Clear hardware E-Stop & hook -> RESUME now cleans & releases cleanly!
+	tr.mu.Lock()
+	tr.onCancel = nil
+	tr.emergency.DriverEmc = false
+	tr.status.DriverEmc = false
+	tr.mu.Unlock()
+	if err := adDuringHW.Execute(ctx, canonical.Command{CommandID: "res-final-ok", DeviceID: "VAMR-001", Type: canonical.CmdResume}); err != nil {
+		t.Fatalf("final RESUME failed: %v", err)
+	}
+	if snap := adDuringHW.Snapshot(); snap.Status != canonical.StatusIdle {
+		t.Fatalf("final snapshot = %+v, want IDLE", snap)
 	}
 }
