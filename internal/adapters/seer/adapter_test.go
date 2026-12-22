@@ -3,6 +3,7 @@ package seer
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"math"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"smartfactory/pkg/canonical"
+	"smartfactory/test/testutil"
 )
 
 type fakeTransport struct {
@@ -28,9 +30,12 @@ type fakeTransport struct {
 	softCalls   []bool
 	taskCalls     int
 	emCalls       int
-	moveErr       error
-	statusErr     error
-	onPureFixed   func(target string) error
+	moveErr     error
+	statusErr   error
+	onPureFixed func(target string) error
+	onCancel    func(ctx context.Context) error
+	onTaskRead  func()
+	callOrder   []string
 }
 
 func newFakeTransport() *fakeTransport {
@@ -105,6 +110,12 @@ func (f *fakeTransport) EmergencyStatus(context.Context) (EmergencyResp, error) 
 
 func (f *fakeTransport) TaskStatus(context.Context) (TaskStatusResp, error) {
 	f.mu.Lock()
+	hook := f.onTaskRead
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	f.mu.Lock()
 	defer f.mu.Unlock()
 	if !f.connected {
 		return TaskStatusResp{}, ErrDisconnected
@@ -159,10 +170,23 @@ func (f *fakeTransport) ResumeNavigation(context.Context) error {
 	return nil
 }
 
-func (f *fakeTransport) CancelNavigation(context.Context) error {
+func (f *fakeTransport) CancelNavigation(ctx context.Context) error {
+	f.mu.Lock()
+	hook := f.onCancel
+	f.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx); err != nil {
+			f.mu.Lock()
+			f.cancelCalls++
+			f.callOrder = append(f.callOrder, "3003")
+			f.mu.Unlock()
+			return err
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.cancelCalls++
+	f.callOrder = append(f.callOrder, "3003")
 	f.status.TaskStatus = TaskStatusCanceled
 	f.status.IsStop = true
 	f.status.VX = 0
@@ -174,8 +198,12 @@ func (f *fakeTransport) StopRobot(context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.stopCalls++
+	f.callOrder = append(f.callOrder, "2000")
 	f.status.IsStop = true
 	f.status.VX, f.status.VY, f.status.W = 0, 0, 0
+	if f.status.TaskStatus == TaskStatusWaiting || f.status.TaskStatus == TaskStatusRunning || f.status.TaskStatus == TaskStatusSuspended {
+		f.status.TaskStatus = TaskStatusCanceled
+	}
 	return nil
 }
 
@@ -183,6 +211,9 @@ func (f *fakeTransport) SoftEmergency(_ context.Context, active bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.softCalls = append(f.softCalls, active)
+	if active {
+		f.callOrder = append(f.callOrder, "6004")
+	}
 	f.emergency.SoftEmc = active
 	f.status.SoftEmc = active
 	if active {
@@ -205,6 +236,7 @@ func testAdapter(t *testing.T, tr *fakeTransport, statePath string, bindings *Bi
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = ad.Close() })
 	return ad
 }
 
@@ -554,5 +586,329 @@ func TestAdapterRestartWhileRobotRunningReportsStoppedFalseAndIssuesZeroCommands
 	if len(tr.moveCalls) != 0 || tr.stopCalls != 0 || tr.cancelCalls != 0 || tr.pauseCalls != 0 || len(tr.softCalls) != 0 {
 		t.Fatalf("latched restart must issue ZERO auto-commands: moves=%v stop=%d cancel=%d pause=%d soft=%v",
 			tr.moveCalls, tr.stopCalls, tr.cancelCalls, tr.pauseCalls, tr.softCalls)
+	}
+}
+
+func TestAdapterMoveAfterCancelEStopCompletedFailedAndBlockedWhileActive(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	bindings, _ := NewStaticBindings(map[string]string{"LOC-A": "LM2", "LOC-B": "LM7"})
+	tr := newFakeTransport()
+	ad := testAdapter(t, tr, statePath, bindings)
+	ctx := context.Background()
+	ad.PollOnce(ctx)
+	if err := ad.Execute(ctx, canonical.Command{CommandID: "res0", DeviceID: "VAMR-001", Type: canonical.CmdResume}); err != nil {
+		t.Fatalf("RESUME: %v", err)
+	}
+
+	// (a) MOVE -> CANCEL -> new MOVE accepted.
+	if err := ad.Execute(ctx, canonical.Command{CommandID: "m-a1", DeviceID: "VAMR-001", Type: canonical.CmdMove, Params: map[string]any{"locationId": "LOC-B"}}); err != nil {
+		t.Fatalf("MOVE a1: %v", err)
+	}
+	if err := ad.Execute(ctx, canonical.Command{CommandID: "can-a", DeviceID: "VAMR-001", Type: canonical.CmdCancel}); err != nil {
+		t.Fatalf("CANCEL a: %v", err)
+	}
+	if err := ad.Execute(ctx, canonical.Command{CommandID: "m-a2", DeviceID: "VAMR-001", Type: canonical.CmdMove, Params: map[string]any{"locationId": "LOC-A"}}); err != nil {
+		t.Fatalf("MOVE after CANCEL rejected: %v", err)
+	}
+
+	// (c) MOVE while RUNNING(2), SUSPENDED(3), or WAITING(1) MUST be rejected.
+	if err := ad.Execute(ctx, canonical.Command{CommandID: "m-c-run", DeviceID: "VAMR-001", Type: canonical.CmdMove, Params: map[string]any{"locationId": "LOC-B"}}); err == nil {
+		t.Fatal("expected MOVE rejected while RUNNING(2)")
+	}
+	if err := ad.Execute(ctx, canonical.Command{CommandID: "pause-c", DeviceID: "VAMR-001", Type: canonical.CmdPause}); err != nil {
+		t.Fatalf("PAUSE: %v", err)
+	}
+	if err := ad.Execute(ctx, canonical.Command{CommandID: "m-c-pause", DeviceID: "VAMR-001", Type: canonical.CmdMove, Params: map[string]any{"locationId": "LOC-B"}}); err == nil {
+		t.Fatal("expected MOVE rejected while SUSPENDED(3)")
+	}
+	tr.mu.Lock()
+	tr.status.TaskStatus = TaskStatusWaiting
+	tr.mu.Unlock()
+	if err := ad.Execute(ctx, canonical.Command{CommandID: "m-c-wait", DeviceID: "VAMR-001", Type: canonical.CmdMove, Params: map[string]any{"locationId": "LOC-B"}}); err == nil {
+		t.Fatal("expected MOVE rejected while WAITING(1)")
+	}
+
+	// (b) E-Stop -> RESUME -> new MOVE accepted.
+	tr.mu.Lock()
+	tr.status.TaskStatus = TaskStatusRunning
+	tr.status.IsStop = false
+	tr.status.VX = 0.5
+	tr.taskStatus.Package.TaskStatusList = []TaskStatusItem{{TaskID: "nav_b", Status: TaskStatusRunning}}
+	tr.mu.Unlock()
+	if err := ad.EmergencyStop(); err != nil {
+		t.Fatalf("EmergencyStop: %v", err)
+	}
+	if err := ad.Execute(ctx, canonical.Command{CommandID: "res-b", DeviceID: "VAMR-001", Type: canonical.CmdResume}); err != nil {
+		t.Fatalf("RESUME after E-Stop: %v", err)
+	}
+	if err := ad.Execute(ctx, canonical.Command{CommandID: "m-b", DeviceID: "VAMR-001", Type: canonical.CmdMove, Params: map[string]any{"locationId": "LOC-B"}}); err != nil {
+		t.Fatalf("MOVE after E-Stop + RESUME rejected: %v", err)
+	}
+
+	// (d) MOVE accepted after COMPLETED(4) and after FAILED(5).
+	tr.mu.Lock()
+	tr.status.TaskStatus = TaskStatusCompleted
+	tr.status.IsStop = true
+	tr.status.VX = 0
+	tr.taskStatus.Package.TaskStatusList = []TaskStatusItem{{TaskID: "nav_b", Status: TaskStatusCompleted}}
+	tr.mu.Unlock()
+	if err := ad.Execute(ctx, canonical.Command{CommandID: "m-d-done", DeviceID: "VAMR-001", Type: canonical.CmdMove, Params: map[string]any{"locationId": "LOC-A"}}); err != nil {
+		t.Fatalf("MOVE after COMPLETED(4) rejected: %v", err)
+	}
+
+	tr.mu.Lock()
+	tr.status.TaskStatus = TaskStatusFailed
+	tr.status.IsStop = true
+	tr.status.VX = 0
+	tr.taskStatus.Package.TaskStatusList = []TaskStatusItem{{TaskID: "nav_f", Status: TaskStatusFailed}}
+	tr.mu.Unlock()
+	if err := ad.Execute(ctx, canonical.Command{CommandID: "m-d-fail", DeviceID: "VAMR-001", Type: canonical.CmdMove, Params: map[string]any{"locationId": "LOC-B"}}); err != nil {
+		t.Fatalf("MOVE after FAILED(5) rejected: %v", err)
+	}
+}
+
+func TestAdapter1100vs1110MismatchCleanupAndRejectWhenUncleanable(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	bindings, _ := NewStaticBindings(map[string]string{"LOC-B": "LM7"})
+	tr := newFakeTransport()
+	ad := testAdapter(t, tr, statePath, bindings)
+	ctx := context.Background()
+	ad.PollOnce(ctx)
+	_ = ad.Execute(ctx, canonical.Command{CommandID: "res0", DeviceID: "VAMR-001", Type: canonical.CmdResume})
+
+	// Case 1: 1100 reports Canceled(6) + is_stop=true, while 1110 retains stale leg Running(2).
+	// Adapter MUST send 3003, re-read until both clear + is_stop=true, and accept MOVE!
+	tr.mu.Lock()
+	tr.status.TaskStatus = TaskStatusCanceled
+	tr.status.TargetID = "LM7"
+	tr.status.IsStop = true
+	tr.taskStatus.Package.TaskStatusList = []TaskStatusItem{{TaskID: "stale-leg", Status: TaskStatusRunning}}
+	tr.mu.Unlock()
+
+	if err := ad.Execute(ctx, canonical.Command{CommandID: "m-cleanable", DeviceID: "VAMR-001", Type: canonical.CmdMove, Params: map[string]any{"locationId": "LOC-B"}}); err != nil {
+		t.Fatalf("MOVE with cleanable 1100/1110 mismatch failed: %v", err)
+	}
+	if tr.cancelCalls != 1 {
+		t.Fatalf("expected 1 CancelNavigation(3003) cleanup call, got %d", tr.cancelCalls)
+	}
+
+	// Case 2: Sticky mismatch where 3003 does NOT clear 1110 active leg -> MUST reject with BOTH 1100 and 1110 statuses!
+	tr.mu.Lock()
+	tr.status.TaskStatus = TaskStatusCanceled
+	tr.status.TargetID = "LM7"
+	tr.status.IsStop = true
+	tr.taskStatus.Package.TaskStatusList = []TaskStatusItem{{TaskID: "sticky-leg", Status: TaskStatusRunning}}
+	tr.onCancel = func(context.Context) error {
+		// Simulate controller returning ret_code=0 to 3003 but failing to clear task_status_list!
+		return nil
+	}
+	tr.mu.Unlock()
+	// Override CancelNavigation side-effect by restoring sticky leg on task read.
+	tr.mu.Lock()
+	tr.onTaskRead = func() {
+		tr.mu.Lock()
+		tr.taskStatus.Package.TaskStatusList = []TaskStatusItem{{TaskID: "sticky-leg", Status: TaskStatusRunning}}
+		tr.mu.Unlock()
+	}
+	tr.mu.Unlock()
+
+	err := ad.Execute(ctx, canonical.Command{CommandID: "m-sticky", DeviceID: "VAMR-001", Type: canonical.CmdMove, Params: map[string]any{"locationId": "LOC-B"}})
+	if err == nil || !strings.Contains(err.Error(), "1100:") || !strings.Contains(err.Error(), "1110:") {
+		t.Fatalf("sticky mismatch err = %v, want rejection containing both 1100 and 1110 states", err)
+	}
+	if len(tr.moveCalls) != 1 {
+		t.Fatalf("sticky mismatch must not send 3051: moveCalls=%v", tr.moveCalls)
+	}
+
+	// Case 3: 3003 clears 1110 leg, but robot still reports is_stop=false -> MUST reject!
+	tr.mu.Lock()
+	tr.onTaskRead = nil
+	tr.onCancel = func(context.Context) error {
+		tr.mu.Lock()
+		tr.status.TaskStatus = TaskStatusCanceled
+		tr.status.IsStop = false // still moving!
+		tr.taskStatus.Package.TaskStatusList = nil
+		tr.mu.Unlock()
+		return errors.New("keep moving")
+	}
+	tr.status.TaskStatus = TaskStatusCanceled
+	tr.status.IsStop = false
+	tr.taskStatus.Package.TaskStatusList = []TaskStatusItem{{TaskID: "moving-leg", Status: TaskStatusRunning}}
+	tr.mu.Unlock()
+	err = ad.Execute(ctx, canonical.Command{CommandID: "m-still-moving", DeviceID: "VAMR-001", Type: canonical.CmdMove, Params: map[string]any{"locationId": "LOC-B"}})
+	if err == nil || !strings.Contains(err.Error(), "1100:") || !strings.Contains(err.Error(), "1110:") {
+		t.Fatalf("still-moving mismatch err = %v, want rejection with both statuses", err)
+	}
+}
+
+func TestAdapterEmergencyStopOrderAndNonBlocking3003Failure(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	bindings, _ := NewStaticBindings(map[string]string{"LOC-B": "LM7"})
+	tr := newFakeTransport()
+	tr.status.TaskStatus = TaskStatusRunning
+	tr.status.IsStop = false
+	tr.status.VX = 0.7
+
+	cancelStarted := make(chan struct{}, 1)
+	releaseCancel := make(chan struct{})
+	tr.onCancel = func(context.Context) error {
+		select {
+		case cancelStarted <- struct{}{}:
+		default:
+		}
+		<-releaseCancel
+		return errors.New("simulated 3003 failure")
+	}
+
+	ad := testAdapter(t, tr, statePath, bindings)
+	ad.PollOnce(context.Background())
+
+	// EmergencyStop MUST send 6004 & 2000 first and return immediately without waiting for blocked/failing 3003!
+	if err := ad.EmergencyStop(); err != nil {
+		t.Fatalf("EmergencyStop err = %v, want nil despite failing 3003", err)
+	}
+	if snap := ad.Snapshot(); !snap.Stopped {
+		t.Fatalf("Stopped must be true immediately after 6004+2000 even while 3003 is blocked: %+v", snap)
+	}
+
+	select {
+	case <-cancelStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected async 3003 to be invoked after 6004+2000")
+	}
+	close(releaseCancel)
+
+	testutil.Eventually(t, time.Second, func() bool {
+		tr.mu.Lock()
+		defer tr.mu.Unlock()
+		return len(tr.callOrder) == 3
+	}, "3003 completes after 6004 and 2000")
+
+	tr.mu.Lock()
+	order := append([]string(nil), tr.callOrder...)
+	tr.mu.Unlock()
+	if len(order) != 3 || order[0] != "6004" || order[1] != "2000" || order[2] != "3003" {
+		t.Fatalf("EmergencyStop call order = %v, want [6004 2000 3003]", order)
+	}
+	if snap := ad.Snapshot(); !snap.Stopped {
+		t.Fatalf("3003 error must NOT alter Stopped=true: %+v", snap)
+	}
+}
+
+type capturedLog struct {
+	level slog.Level
+	msg   string
+	attrs map[string]any
+}
+
+// sharedCaptureHandler preserves one slice across WithAttrs children (like log.With("device", ...)).
+type sharedCaptureHandler struct {
+	mu      *sync.Mutex
+	records *[]capturedLog
+	base    []slog.Attr
+}
+
+func newSharedCaptureHandler() *sharedCaptureHandler {
+	return &sharedCaptureHandler{mu: &sync.Mutex{}, records: &[]capturedLog{}}
+}
+func (h *sharedCaptureHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *sharedCaptureHandler) Handle(_ context.Context, r slog.Record) error {
+	attrs := map[string]any{}
+	for _, a := range h.base {
+		attrs[a.Key] = a.Value.Any()
+	}
+	r.Attrs(func(a slog.Attr) bool {
+		attrs[a.Key] = a.Value.Any()
+		return true
+	})
+	h.mu.Lock()
+	*h.records = append(*h.records, capturedLog{level: r.Level, msg: r.Message, attrs: attrs})
+	h.mu.Unlock()
+	return nil
+}
+func (h *sharedCaptureHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return &sharedCaptureHandler{mu: h.mu, records: h.records, base: append(append([]slog.Attr(nil), h.base...), attrs...)}
+}
+func (h *sharedCaptureHandler) WithGroup(string) slog.Handler { return h }
+func (h *sharedCaptureHandler) snapshot() []capturedLog {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]capturedLog(nil), (*h.records)...)
+}
+func (h *sharedCaptureHandler) reset() {
+	h.mu.Lock()
+	*h.records = nil
+	h.mu.Unlock()
+}
+
+func TestAdapterStructuredLoggingCommandsAndOnlineTransitionsNoPollSpam(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	bindings, _ := NewStaticBindings(map[string]string{"LOC-B": "LM7"})
+	tr := newFakeTransport()
+	capH := newSharedCaptureHandler()
+	st, _ := OpenStateStore(statePath)
+	ad, err := NewAdapter(AdapterConfig{
+		Ref:          canonical.DeviceRef{Site: "SITE01", Zone: "ZONE_A", Class: "amr", ID: "VAMR-001"},
+		PollInterval: 50 * time.Millisecond,
+		StaleAfter:   500 * time.Millisecond,
+	}, tr, bindings, st, slog.New(capH))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ad.Close() })
+
+	ctx := context.Background()
+	ad.PollOnce(ctx)
+	capH.reset()
+
+	// 1. Steady-state status polling MUST produce ZERO log records!
+	for i := 0; i < 5; i++ {
+		ad.PollOnce(ctx)
+	}
+	if recs := capH.snapshot(); len(recs) != 0 {
+		t.Fatalf("expected 0 logs during steady status polling, got %+v", recs)
+	}
+
+	// 2. Commands emit INFO log with commandId, type, accepted, and reason (on reject).
+	_ = ad.Execute(ctx, canonical.Command{CommandID: "cmd-res-log", DeviceID: "VAMR-001", Type: canonical.CmdResume})
+	_ = ad.Execute(ctx, canonical.Command{CommandID: "cmd-bad-loc", DeviceID: "VAMR-001", Type: canonical.CmdMove, Params: map[string]any{"locationId": "UNKNOWN"}})
+
+	var sawAccepted, sawRejected bool
+	for _, r := range capH.snapshot() {
+		if r.level != slog.LevelInfo || r.msg != "SEER command processed" {
+			continue
+		}
+		if r.attrs["commandId"] == "cmd-res-log" && r.attrs["type"] == "RESUME" && r.attrs["accepted"] == true {
+			sawAccepted = true
+		}
+		if r.attrs["commandId"] == "cmd-bad-loc" && r.attrs["type"] == "MOVE" && r.attrs["accepted"] == false && r.attrs["reason"] != "" {
+			sawRejected = true
+		}
+	}
+	if !sawAccepted || !sawRejected {
+		t.Fatalf("missing expected command INFO logs: accepted=%v rejected=%v records=%+v", sawAccepted, sawRejected, capH.snapshot())
+	}
+
+	// 3. Offline -> Online transitions emit INFO logs.
+	capH.reset()
+	tr.setConnected(false)
+	tr.setConnected(true)
+	var sawOffline, sawOnline bool
+	for _, r := range capH.snapshot() {
+		if r.level == slog.LevelInfo && r.msg == "SEER robot connection state changed" {
+			if r.attrs["state"] == "offline" {
+				sawOffline = true
+			}
+			if r.attrs["state"] == "online" {
+				sawOnline = true
+			}
+		}
+	}
+	if !sawOffline || !sawOnline {
+		t.Fatalf("missing offline/online transition INFO logs: offline=%v online=%v records=%+v", sawOffline, sawOnline, capH.snapshot())
 	}
 }

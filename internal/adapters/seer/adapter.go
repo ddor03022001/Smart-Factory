@@ -21,6 +21,9 @@ const (
 
 	// velocityZeroEps is the max speed magnitude (m/s or rad/s) considered stationary.
 	velocityZeroEps = 1e-3
+
+	// maxTaskCleanupReads bounds immediate 1110/1100 re-reads after sending 3003 to resolve a mismatch.
+	maxTaskCleanupReads = 5
 )
 
 var (
@@ -45,21 +48,26 @@ type AdapterConfig struct {
 // robot controller ONLY — it is NOT a safety-rated (SIL/PLe) hardware emergency stop.
 // Hardware E-Stop release is never assumed and is always verified via 1012 (ReqEmergency).
 type Adapter struct {
-	cfg      AdapterConfig
-	client   Transport
-	bindings StationResolver
-	state    *StateStore
-	log      *slog.Logger
-	now      func() time.Time
+	cfg         AdapterConfig
+	client      Transport
+	bindings    StationResolver
+	state       *StateStore
+	log         *slog.Logger
+	now         func() time.Time
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
+	bgWg        sync.WaitGroup
 
-	mu           sync.Mutex
-	hasSnap      bool
-	snap         StatusAll1
-	lastPollOK   time.Time
-	wasConnected bool
-	lastTask     TaskStatusResp
-	hasTask      bool
-	presenceCb   func(bool)
+	mu             sync.Mutex
+	hasSnap        bool
+	snap           StatusAll1
+	lastPollOK     time.Time
+	wasConnected   bool
+	hasOnlineState bool
+	lastOnline     bool
+	lastTask       TaskStatusResp
+	hasTask        bool
+	presenceCb     func(bool)
 }
 
 var (
@@ -92,13 +100,16 @@ func NewAdapter(cfg AdapterConfig, client Transport, bindings StationResolver, s
 	if log == nil {
 		log = slog.Default()
 	}
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	a := &Adapter{
-		cfg:      cfg,
-		client:   client,
-		bindings: bindings,
-		state:    state,
-		log:      log.With("device", cfg.Ref.ID),
-		now:      time.Now,
+		cfg:         cfg,
+		client:      client,
+		bindings:    bindings,
+		state:       state,
+		log:         log.With("device", cfg.Ref.ID),
+		now:         time.Now,
+		closeCtx:    closeCtx,
+		closeCancel: closeCancel,
 	}
 	client.OnOnlineChange(a.handleOnlineChange)
 	return a, nil
@@ -124,10 +135,27 @@ func (a *Adapter) OnPresenceChange(fn func(online bool)) {
 func (a *Adapter) handleOnlineChange(online bool) {
 	a.mu.Lock()
 	cb := a.presenceCb
+	changed := !a.hasOnlineState || a.lastOnline != online
+	hadState := a.hasOnlineState
+	prevOnline := a.lastOnline
+	a.hasOnlineState = true
+	a.lastOnline = online
 	if !online {
 		a.wasConnected = false
 	}
 	a.mu.Unlock()
+
+	if changed {
+		state := "offline"
+		if online {
+			state = "online"
+		}
+		if hadState {
+			a.log.Info("SEER robot connection state changed", "state", state, "previousOnline", prevOnline)
+		} else {
+			a.log.Info("SEER robot connection state changed", "state", state)
+		}
+	}
 	if cb != nil {
 		cb(online)
 	}
@@ -272,11 +300,13 @@ func (a *Adapter) recordStatus(st StatusAll1) {
 }
 
 // EmergencyStop implements adaptersdk.Adapter.
-// Persists the software E-Stop latch atomically (with fsync) and sends SEER 6004(true)
-// + 2000(StopRobot) on priority channels.
+// Persists the software E-Stop latch atomically (with fsync), sends SEER 6004(true)
+// and 2000(StopRobot) immediately first, refreshes 1100 so Stopped is reported without delay,
+// and then dispatches 3003(CancelNavigation) asynchronously on the priority channel so a slow
+// or failing 3003 never slows down or alters Stopped confirmation.
 // NOTE: This triggers controller software E-Stop (soft_emc), NOT a safety-rated SIL/PLe hardware stop.
 func (a *Adapter) EmergencyStop() error {
-	a.log.Warn("triggering SEER software E-Stop (6004 soft_emc + 2000 stop) — NOT a safety-rated hardware E-Stop")
+	a.log.Warn("triggering SEER software E-Stop (6004 soft_emc + 2000 stop, followed by priority 3003 cancel) — NOT a safety-rated hardware E-Stop")
 	persistErr := a.state.SetSoftEStopLatched(true)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -289,26 +319,59 @@ func (a *Adapter) EmergencyStop() error {
 		if st, err := a.client.StatusAll1(ctx); err == nil {
 			a.recordStatus(st)
 		}
+		a.bgWg.Add(1)
+		go a.cancelAfterEStop()
 	}
-	return errors.Join(persistErr, softErr, stopErr)
+	err := errors.Join(persistErr, softErr, stopErr)
+	a.logCommandResult("", canonical.CmdEStop, err)
+	return err
+}
+
+func (a *Adapter) cancelAfterEStop() {
+	defer a.bgWg.Done()
+	ctx, cancel := context.WithTimeout(a.closeCtx, time.Second)
+	defer cancel()
+	if err := a.client.CancelNavigation(ctx); err != nil {
+		a.log.Warn("SEER post-E-Stop CancelNavigation(3003) failed (Stopped unaffected)", "err", err)
+	}
 }
 
 // Execute implements adaptersdk.Adapter for canonical commands (MOVE, PAUSE, RESUME, CANCEL, STOP).
 func (a *Adapter) Execute(ctx context.Context, cmd canonical.Command) error {
+	var err error
 	switch cmd.Type {
 	case canonical.CmdResume:
-		return a.execResume(ctx)
+		err = a.execResume(ctx)
 	case canonical.CmdStop:
-		return a.execStop(ctx)
+		err = a.execStop(ctx)
 	case canonical.CmdCancel:
-		return a.execCancel(ctx)
+		err = a.execCancel(ctx)
 	case canonical.CmdPause:
-		return a.execPause(ctx)
+		err = a.execPause(ctx)
 	case canonical.CmdMove:
-		return a.execMove(ctx, cmd)
+		err = a.execMove(ctx, cmd)
 	default:
-		return fmt.Errorf("seer: unsupported command type %s", cmd.Type)
+		err = fmt.Errorf("seer: unsupported command type %s", cmd.Type)
 	}
+	a.logCommandResult(cmd.CommandID, cmd.Type, err)
+	return err
+}
+
+func (a *Adapter) logCommandResult(commandID string, cmdType canonical.CommandType, err error) {
+	if err != nil {
+		a.log.Info("SEER command processed",
+			"commandId", commandID,
+			"type", string(cmdType),
+			"accepted", false,
+			"reason", err.Error(),
+		)
+		return
+	}
+	a.log.Info("SEER command processed",
+		"commandId", commandID,
+		"type", string(cmdType),
+		"accepted", true,
+	)
 }
 
 func (a *Adapter) execStop(ctx context.Context) error {
@@ -483,8 +546,51 @@ func (a *Adapter) execMove(ctx context.Context, cmd canonical.Command) error {
 	if em.HardwareEStopActive() || em.SoftEmc {
 		return fmt.Errorf("seer: robot emergency stop active (emergency=%v driver_emc=%v soft_emc=%v)", em.Emergency, em.DriverEmc, em.SoftEmc)
 	}
-	if ts.HasActiveTask() || isTaskBusy(st.TaskStatus) {
-		return fmt.Errorf("seer: robot already has active task (task_status=%d target=%q)", st.TaskStatus, st.TargetID)
+	if isTaskBusy(st.TaskStatus) {
+		return fmt.Errorf("seer: robot already has active task (1100: task_status=%d is_stop=%v target=%q; 1110: active_legs=%v)",
+			st.TaskStatus, st.IsStop, st.TargetID, ts.ActiveLegStatuses())
+	}
+	if ts.HasActiveTask() {
+		// 1100 reports a terminal/idle state while 1110 still shows active leg(s):
+		// NEVER ignore the contradiction. Send 3003 to clear residual task state and re-read
+		// until BOTH 1100 and 1110 confirm no active task AND is_stop==true.
+		a.log.Warn("SEER 1100/1110 task status mismatch; sending 3003 to clear residual task",
+			"status1100", st.TaskStatus,
+			"isStop", st.IsStop,
+			"activeLegs1110", ts.ActiveLegStatuses(),
+		)
+		if err := a.client.CancelNavigation(ctx); err != nil {
+			return fmt.Errorf("seer: 1100/1110 mismatch cleanup via 3003 failed (1100: task_status=%d is_stop=%v; 1110: active_legs=%v): %w",
+				st.TaskStatus, st.IsStop, ts.ActiveLegStatuses(), err)
+		}
+		for i := 0; i < maxTaskCleanupReads; i++ {
+			if ctx.Err() != nil {
+				break
+			}
+			ts2, err := a.client.TaskStatus(ctx)
+			if err != nil {
+				return fmt.Errorf("seer: re-read 1110 after 3003 cleanup (1100: task_status=%d is_stop=%v; 1110: active_legs=%v): %w",
+					st.TaskStatus, st.IsStop, ts.ActiveLegStatuses(), err)
+			}
+			st2, err := a.client.StatusAll1(ctx)
+			if err != nil {
+				return fmt.Errorf("seer: re-read 1100 after 3003 cleanup (1100: task_status=%d is_stop=%v; 1110: active_legs=%v): %w",
+					st.TaskStatus, st.IsStop, ts2.ActiveLegStatuses(), err)
+			}
+			ts, st = ts2, st2
+			a.mu.Lock()
+			a.lastTask = ts
+			a.hasTask = true
+			a.mu.Unlock()
+			a.recordStatus(st)
+			if !ts.HasActiveTask() && !isTaskBusy(st.TaskStatus) && st.IsStop {
+				break
+			}
+		}
+		if ts.HasActiveTask() || isTaskBusy(st.TaskStatus) || !st.IsStop {
+			return fmt.Errorf("seer: unable to clear mismatched task after 3003 (1100: task_status=%d is_stop=%v target=%q; 1110: active_legs=%v)",
+				st.TaskStatus, st.IsStop, st.TargetID, ts.ActiveLegStatuses())
+		}
 	}
 
 	// Write-ahead persistence BEFORE sending 3051: records OutcomeUnknown with fsync so a
@@ -608,8 +714,13 @@ func (a *Adapter) Snapshot() canonical.Telemetry {
 	return t
 }
 
-// Close closes the underlying SEER TCP client.
-func (a *Adapter) Close() error { return a.client.Close() }
+// Close cancels background post-E-Stop cleanup, closes the SEER TCP client, and waits for cleanup exit.
+func (a *Adapter) Close() error {
+	a.closeCancel()
+	err := a.client.Close()
+	a.bgWg.Wait()
+	return err
+}
 
 func isZeroVelocity(s StatusAll1) bool {
 	return math.Abs(s.VX) <= velocityZeroEps &&
@@ -618,7 +729,7 @@ func isZeroVelocity(s StatusAll1) bool {
 }
 
 func isTaskBusy(taskStatus int) bool {
-	return taskStatus == TaskStatusWaiting || taskStatus == TaskStatusRunning || taskStatus == TaskStatusSuspended
+	return !IsTaskTerminal(taskStatus)
 }
 
 func taskStatusLabel(taskStatus int) string {

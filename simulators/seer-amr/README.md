@@ -73,6 +73,7 @@ docker compose -f docker-compose.fleet.yml up -d --build
 | `POST` | `/sim/api/faults/block` | Ép trạng thái vật cản (`{"blocked": true, "reason": 1}`) |
 | `POST` | `/sim/api/faults/emergency` | Bật/tắt E-stop (`{"emergency": true, "soft_emc": false}`) |
 | `POST/DELETE` | `/sim/api/faults/alarm` | Tiêm/xóa lỗi (`{"level":"error","code":"52900","desc":"..."}`) |
+| `GET/POST` | `/sim/api/faults/task-desync` | Tiêm lỗi lệch pha `1100`/`1110` (`{"desync_stop_legs": true, "sticky_active_legs": false}`) |
 | `POST/DELETE` | `/sim/api/obstacles` | Đặt/xóa vật cản ảo trên map (tương tác thật với LiDAR & Auto-Block) |
 | `POST` | `/sim/api/network` | Giả lập lag / rớt gói (`{"latency_ms": 300, "drop_rate": 0.05}`) |
 | `POST` | `/sim/api/network/disconnect` | Ngắt cưỡng bức kết nối TCP để test auto-reconnect |

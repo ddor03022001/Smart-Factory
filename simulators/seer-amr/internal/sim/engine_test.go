@@ -228,3 +228,61 @@ func TestFinalStationSmoothAlignmentNoSnap(t *testing.T) {
 		t.Fatalf("expected smooth final alignment to 0 rad at LM11, got %.4f rad", done.Angle)
 	}
 }
+
+func TestStopRobotSyncsTaskLegsAndTaskDesyncFault(t *testing.T) {
+	eng := newTestEngine(t)
+
+	// 1. Default consistent mode: StopRobot cancels both taskStatus and taskLegs (while running & while paused).
+	if err := eng.StartPureFixedPath("SELF_POSITION", "LM17"); err != nil {
+		t.Fatalf("StartPureFixedPath: %v", err)
+	}
+	eng.StopRobot()
+	snap := eng.Snapshot()
+	if snap.TaskStatus != TaskStatusCanceled || len(snap.TaskLegs) == 0 || snap.TaskLegs[0].Status != TaskStatusCanceled {
+		t.Fatalf("consistent StopRobot from running -> taskStatus=%d legs=%+v, want all Canceled(6)", snap.TaskStatus, snap.TaskLegs)
+	}
+
+	if err := eng.StartPureFixedPath("SELF_POSITION", "LM17"); err != nil {
+		t.Fatalf("second StartPureFixedPath: %v", err)
+	}
+	if err := eng.PauseNavigation(); err != nil {
+		t.Fatalf("PauseNavigation: %v", err)
+	}
+	eng.StopRobot()
+	snap = eng.Snapshot()
+	if snap.TaskStatus != TaskStatusCanceled || snap.TaskLegs[0].Status != TaskStatusCanceled {
+		t.Fatalf("consistent StopRobot from paused -> taskStatus=%d legs=%+v, want all Canceled(6)", snap.TaskStatus, snap.TaskLegs)
+	}
+
+	// 2. Desync fault mode 1 (desyncStopLegs=true, stickyActiveLegs=false):
+	//    StopRobot leaves taskLegs in Running(2) while taskStatus=Canceled(6); CancelNavigation(3003) cleans it.
+	eng.SetTaskDesyncFault(true, false)
+	if err := eng.StartPureFixedPath("SELF_POSITION", "LM17"); err != nil {
+		t.Fatalf("StartPureFixedPath fault mode 1: %v", err)
+	}
+	eng.StopRobot()
+	snap = eng.Snapshot()
+	if snap.TaskStatus != TaskStatusCanceled || snap.TaskLegs[0].Status != TaskStatusRunning {
+		t.Fatalf("fault mode 1 StopRobot -> taskStatus=%d legs=%+v, want 6 and leg=2", snap.TaskStatus, snap.TaskLegs)
+	}
+	if err := eng.CancelNavigation(); err != nil {
+		t.Fatalf("CancelNavigation: %v", err)
+	}
+	snap = eng.Snapshot()
+	if snap.TaskLegs[0].Status != TaskStatusCanceled {
+		t.Fatalf("fault mode 1 CancelNavigation -> legs=%+v, want leg=6", snap.TaskLegs)
+	}
+
+	// 3. Desync fault mode 2 (desyncStopLegs=true, stickyActiveLegs=true):
+	//    Even CancelNavigation(3003) leaves taskLegs stuck in Running(2).
+	eng.SetTaskDesyncFault(true, true)
+	if err := eng.StartPureFixedPath("SELF_POSITION", "LM17"); err != nil {
+		t.Fatalf("StartPureFixedPath fault mode 2: %v", err)
+	}
+	eng.StopRobot()
+	_ = eng.CancelNavigation()
+	snap = eng.Snapshot()
+	if snap.TaskStatus != TaskStatusCanceled || snap.TaskLegs[0].Status != TaskStatusRunning {
+		t.Fatalf("fault mode 2 CancelNavigation -> taskStatus=%d legs=%+v, want 6 and sticky leg=2", snap.TaskStatus, snap.TaskLegs)
+	}
+}

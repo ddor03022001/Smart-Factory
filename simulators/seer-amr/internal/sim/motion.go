@@ -214,10 +214,8 @@ func (e *Engine) CancelNavigation() error {
 	e.taskStatus = TaskStatusCanceled
 	e.moveStatusInfo = "canceled"
 	e.zeroVelocitiesLocked()
-	for i := range e.taskLegs {
-		if e.taskLegs[i].Status == TaskStatusRunning || e.taskLegs[i].Status == TaskStatusSuspended || e.taskLegs[i].Status == TaskStatusWaiting {
-			e.taskLegs[i].Status = TaskStatusCanceled
-		}
+	if !e.stickyActiveLegs {
+		e.cancelActiveTaskLegsLocked()
 	}
 	return nil
 }
@@ -230,12 +228,23 @@ func (e *Engine) StopRobot() {
 	e.activeRoute = nil
 	e.turningInPlace = false
 	e.nextCornerIdx = 0
-	if e.taskStatus == TaskStatusRunning {
+	if e.taskStatus == TaskStatusWaiting || e.taskStatus == TaskStatusRunning || e.taskStatus == TaskStatusSuspended {
 		e.taskStatus = TaskStatusCanceled
 		e.moveStatusInfo = "stopped"
 	}
+	if !e.desyncStopLegs {
+		e.cancelActiveTaskLegsLocked()
+	}
 	e.rVx, e.rVy, e.rW = 0, 0, 0
 	e.zeroVelocitiesLocked()
+}
+
+func (e *Engine) cancelActiveTaskLegsLocked() {
+	for i := range e.taskLegs {
+		if e.taskLegs[i].Status == TaskStatusRunning || e.taskLegs[i].Status == TaskStatusSuspended || e.taskLegs[i].Status == TaskStatusWaiting {
+			e.taskLegs[i].Status = TaskStatusCanceled
+		}
+	}
 }
 
 // StartOpenLoopMotion handles Cmd 2010: manual velocity command with duration timeout.

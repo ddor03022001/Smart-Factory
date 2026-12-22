@@ -246,10 +246,16 @@ go test -tags integration -v -run TestSEERAMR ./test/integration/...  # tự kh�
    - File trạng thái thiếu hoặc hỏng sẽ khởi động ở trạng thái chốt E-Stop mềm (`6004`, **không** phải dừng khẩn cấp phần cứng đạt chuẩn an toàn SIL/PLe) cho tới khi nhận lệnh `RESUME` tường minh và đọc lại `1012` xác nhận không còn `emergency`/`driver_emc`.
    - Khi khởi động lại hoặc nối lại lúc xe đang chạy nhiệm vụ, adapter chỉ đọc `1110`/`1100`, báo trung thực `stopped=false` và không tự phát lệnh chuyển động hay dừng ngầm.
    - Kênh ưu tiên riêng trên cổng điều hướng (`19206` cho `3001`/`3003`) mặc định bật (`SEER_PRIORITY_CONN=true`); đặt `SEER_PRIORITY_CONN=false` để gom về một kết nối duy nhất nếu xe thật giới hạn số kết nối mỗi cổng.
+   - Bảng mã `task_status` (nguồn: giao thức SEER/RBK TCP API `1020`/`1100`/`1110` và bộ giả lập [simulators/seer-amr/internal/sim/state.go](./simulators/seer-amr/internal/sim/state.go)):
+     - **Chưa kết thúc (chặn `MOVE` mới):** `1` (`WAITING`), `2` (`RUNNING`), `3` (`SUSPENDED`/tạm dừng), và mọi mã lạ ngoài `0..6`.
+     - **Đã kết thúc (cho phép `MOVE` mới):** `0` (`NONE`), `4` (`COMPLETED`), `5` (`FAILED`), `6` (`CANCELED`).
+     - Khi `1100` (`task_status`) và `1110` (`task_status_list`) mâu thuẫn (`1100` đã kết thúc nhưng `1110` còn leg đang chạy), adapter gửi `3003` dọn nhiệm vụ tồn đọng rồi đọc lại tới khi cả hai cùng báo trống và `is_stop=true`; nếu vẫn không dọn được thì từ chối `MOVE` và ghi cả hai trạng thái vào lý do `Ack`.
+     - Khi kích hoạt `EmergencyStop`, adapter gửi `6004` + `2000` ngay trước và làm mới `Stopped`, sau đó gửi `3003` bất đồng bộ trên kênh ưu tiên để lỗi `3003` không làm chậm hay sai lệch trạng thái `Stopped`.
 
 #### Danh sách điểm cần đối chiếu khi đấu nối với xe AMR SEER thật
 
 - **Mã lỗi `ret_code`**: đối chiếu bảng mã `ret_code` thực tế trên firmware xe thật (không chỉ các mã của simulator như `40001`, `40011`) đối với lệnh điều hướng `3051`, tạm dừng/hủy `3001`/`3003`, dừng khẩn mềm `6004` và phản hồi `1100`/`1012`/`1110`.
+- **Đồng bộ `1100` và `1110` sau `2000` và `3003`**: kiểm tra trên firmware thật xem sau `2000 (StopRobot)` và `3003 (CancelNavigation)`, cả `task_status` trong `1100` lẫn `task_status_list` trong `1110` có đồng bộ về trạng thái kết thúc (`6`/`0`) và `is_stop=true` hay bị lệch pha (có thể tái hiện kiểm thử trên simulator qua `POST /sim/api/faults/task-desync`).
 - **Giới hạn số kết nối mỗi cổng**: kiểm tra số kết nối TCP đồng thời tối đa mà bộ điều khiển xe thật cho phép trên từng cổng (nhất là cổng điều hướng `19206` đang dùng 2 socket khi `SEER_PRIORITY_CONN=true`); nếu bộ điều khiển chỉ nhận 1 kết nối/cổng thì đặt `SEER_PRIORITY_CONN=false`.
 - **Quyền điều khiển `4005`**: xác minh cơ chế `current_lock` khi chạy chung với Roboshop hoặc hệ điều phối khác, chỉ bật `SEER_PREEMPT_CONTROL=true` (kèm `SEER_PREEMPT_NICKNAME`) khi đã chốt quy trình vận hành để tránh giành quyền ngầm lúc đang lái tay.
 - **Lỗi khi hai trạm không có đường**: thử gửi `3051` giữa hai trạm không liên thông hoặc bị khóa tuyến trên bản đồ thật để đối chiếu chính xác `ret_code`, `err_msg`, mã `task_status` (`FAILED = 5`) và dữ liệu trả về từ `1110`.

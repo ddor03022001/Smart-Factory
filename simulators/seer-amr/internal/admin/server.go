@@ -62,6 +62,7 @@ func NewServer(port int, engine *sim.Engine, tcpMgr *protocol.ServerManager) *Se
 	mux.HandleFunc("/sim/api/faults/emergency", s.handleFaultEmergency)
 	mux.HandleFunc("/sim/api/faults/alarm", s.handleFaultAlarm)
 	mux.HandleFunc("/sim/api/faults/motor", s.handleFaultMotor)
+	mux.HandleFunc("/sim/api/faults/task-desync", s.handleFaultTaskDesync)
 	mux.HandleFunc("/sim/api/obstacles", s.handleObstacles)
 	mux.HandleFunc("/sim/api/obstacles/", s.handleObstacleByID)
 	mux.HandleFunc("/sim/api/network", s.handleNetwork)
@@ -486,6 +487,34 @@ func (s *Server) handleFaultMotor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
+}
+
+func (s *Server) handleFaultTaskDesync(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		desyncStop, sticky := s.engine.TaskDesyncFault()
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"desync_stop_legs":   desyncStop,
+			"sticky_active_legs": sticky,
+		})
+	case http.MethodPost:
+		var req struct {
+			DesyncStopLegs   bool `json:"desync_stop_legs"`
+			StickyActiveLegs bool `json:"sticky_active_legs"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.engine.SetTaskDesyncFault(req.DesyncStopLegs, req.StickyActiveLegs)
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"ok":                 true,
+			"desync_stop_legs":   req.DesyncStopLegs,
+			"sticky_active_legs": req.StickyActiveLegs,
+		})
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "GET or POST required")
+	}
 }
 
 func (s *Server) handleObstacles(w http.ResponseWriter, r *http.Request) {

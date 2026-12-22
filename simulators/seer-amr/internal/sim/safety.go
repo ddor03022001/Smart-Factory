@@ -17,6 +17,22 @@ func (e *Engine) SetSoftEmergency(active bool) {
 	}
 }
 
+// SetTaskDesyncFault configures fault injection to simulate controller firmware where
+// 1100 reports terminal task_status (e.g. Canceled) while 1110 retains active task legs.
+func (e *Engine) SetTaskDesyncFault(desyncStopLegs, stickyActiveLegs bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.desyncStopLegs = desyncStopLegs
+	e.stickyActiveLegs = stickyActiveLegs
+}
+
+// TaskDesyncFault returns the active 1100/1110 desync fault-injection settings.
+func (e *Engine) TaskDesyncFault() (desyncStopLegs, stickyActiveLegs bool) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.desyncStopLegs, e.stickyActiveLegs
+}
+
 // SetHardwareEmergency sets hardware emergency / driver_emc / electric flags (Admin Fault Injection).
 func (e *Engine) SetHardwareEmergency(emergency, driverEmc, electric *bool) {
 	e.mu.Lock()

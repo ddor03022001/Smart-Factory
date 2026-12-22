@@ -65,7 +65,10 @@ const (
 	ReqSoftEmergency uint16 = 6004
 )
 
-// SEER/RBK navigation task_status values.
+// SEER/RBK navigation task_status values (source: SEER/RBK TCP API 1020/1100/1110
+// and simulators/seer-amr/internal/sim/state.go).
+// Terminal (non-blocking): 0 (None), 4 (Completed), 5 (Failed), 6 (Canceled).
+// Active (blocking new MOVE): 1 (Waiting), 2 (Running), 3 (Suspended).
 const (
 	TaskStatusNone      = 0
 	TaskStatusWaiting   = 1
@@ -75,6 +78,17 @@ const (
 	TaskStatusFailed    = 5
 	TaskStatusCanceled  = 6
 )
+
+// IsTaskTerminal reports whether a SEER task_status code represents a finished/no-task state
+// that does NOT block issuing a new MOVE command.
+func IsTaskTerminal(status int) bool {
+	switch status {
+	case TaskStatusNone, TaskStatusCompleted, TaskStatusFailed, TaskStatusCanceled:
+		return true
+	default:
+		return false
+	}
+}
 
 // ResponseID maps a SEER request ID to its expected response message type.
 func ResponseID(reqID uint16) uint16 { return reqID + 10000 }
@@ -295,14 +309,23 @@ type TaskStatusResp struct {
 	Package TaskStatusPackage `json:"task_status_package"`
 }
 
-// HasActiveTask reports whether any task leg reported by 1110 is waiting, running, or suspended.
-func (r TaskStatusResp) HasActiveTask() bool {
+// ActiveLegStatuses returns the status codes of all non-terminal task legs in 1110.
+// (404 is SEER's "queried task_id not found" sentinel and is ignored.)
+func (r TaskStatusResp) ActiveLegStatuses() []int {
+	var out []int
 	for _, item := range r.Package.TaskStatusList {
-		if item.Status == TaskStatusWaiting || item.Status == TaskStatusRunning || item.Status == TaskStatusSuspended {
-			return true
+		if item.Status == 404 || IsTaskTerminal(item.Status) {
+			continue
 		}
+		out = append(out, item.Status)
 	}
-	return false
+	return out
+}
+
+// HasActiveTask reports whether any task leg reported by 1110 is in a non-terminal state
+// (waiting, running, suspended, or unknown non-terminal status).
+func (r TaskStatusResp) HasActiveTask() bool {
+	return len(r.ActiveLegStatuses()) > 0
 }
 
 // MetersToMM converts robot-local SEER meters to canonical millimeters.

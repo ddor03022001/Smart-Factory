@@ -721,3 +721,127 @@ func TestSEERAMRHungTCPReconnectLeakAndKillMidRun(t *testing.T) {
 		return runtime.NumGoroutine() <= baseGoroutines+6
 	}, "goroutine count returns to baseline without leak")
 }
+
+func TestSEERAMRTaskStatusTransitionsAndDesyncFaultModes(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Use faster timeScale=5.0 so we can also verify COMPLETED(4) -> new MOVE quickly.
+	sim := startLiveSEERSim(t, 5.0)
+	hub := membus.NewHub()
+	reg := registry.New()
+	if err := reg.Watch(hub.Connect(nil)); err != nil {
+		t.Fatal(err)
+	}
+	sup, err := safety.New(safety.Config{Site: seerIntegSite, Zone: seerIntegZone, Timeout: 2 * time.Second, StaleAfter: time.Minute}, hub.Connect(nil), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sup.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	ref := canonical.DeviceRef{Site: seerIntegSite, Zone: seerIntegZone, Class: "amr", ID: "VAMR-INTEG-04"}
+	bindings, _ := seer.NewStaticBindings(map[string]string{
+		"LOC-HOME":  "LM1",
+		"LOC-NEAR":  "LM2",
+		"LOC-FAR":   "LM17",
+		"LOC-MID":   "LM5",
+	})
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	acks := testutil.Collect(t, hub.Connect(nil), ref.Topic(canonical.KindAck))
+
+	startIntegAdapter(t, hub, ref, sim.clientConfig(), statePath, bindings, 30*time.Millisecond, 1500*time.Millisecond, 25*time.Millisecond)
+	testutil.Eventually(t, 3*time.Second, func() bool {
+		d, ok := reg.Get(ref.ID)
+		return ok && d.Online && d.Telemetry != nil
+	}, "adapter online")
+
+	if ack := sendAndWaitAck(t, hub, ref, acks, canonical.Command{Type: canonical.CmdResume}); !ack.Accepted {
+		t.Fatalf("initial RESUME: %+v", ack)
+	}
+
+	// --- Mode 1: Consistent simulator (default desync_stop_legs=false) ---
+	// (a) CANCEL -> new MOVE accepted.
+	if ack := sendAndWaitAck(t, hub, ref, acks, canonical.Command{Type: canonical.CmdMove, Params: map[string]any{"locationId": "LOC-FAR"}}); !ack.Accepted {
+		t.Fatalf("MOVE before CANCEL: %+v", ack)
+	}
+	testutil.Eventually(t, 3*time.Second, func() bool {
+		d, _ := reg.Get(ref.ID)
+		return d.Telemetry != nil && d.Telemetry.JobState == "RUNNING"
+	}, "running before cancel")
+
+	// (c1) MOVE while RUNNING rejected.
+	if ack := sendAndWaitAck(t, hub, ref, acks, canonical.Command{Type: canonical.CmdMove, Params: map[string]any{"locationId": "LOC-MID"}}); ack.Accepted {
+		t.Fatalf("MOVE accepted while RUNNING: %+v", ack)
+	}
+
+	// (c2) PAUSE -> MOVE while SUSPENDED rejected.
+	if ack := sendAndWaitAck(t, hub, ref, acks, canonical.Command{Type: canonical.CmdPause}); !ack.Accepted {
+		t.Fatalf("PAUSE: %+v", ack)
+	}
+	testutil.Eventually(t, 3*time.Second, func() bool {
+		d, _ := reg.Get(ref.ID)
+		return d.Telemetry != nil && d.Telemetry.JobState == "PAUSED"
+	}, "paused")
+	if ack := sendAndWaitAck(t, hub, ref, acks, canonical.Command{Type: canonical.CmdMove, Params: map[string]any{"locationId": "LOC-MID"}}); ack.Accepted {
+		t.Fatalf("MOVE accepted while PAUSED: %+v", ack)
+	}
+
+	if ack := sendAndWaitAck(t, hub, ref, acks, canonical.Command{Type: canonical.CmdCancel}); !ack.Accepted {
+		t.Fatalf("CANCEL: %+v", ack)
+	}
+	if ack := sendAndWaitAck(t, hub, ref, acks, canonical.Command{Type: canonical.CmdMove, Params: map[string]any{"locationId": "LOC-FAR"}}); !ack.Accepted {
+		t.Fatalf("(a) MOVE after CANCEL rejected: %+v", ack)
+	}
+
+	// (b) Zone E-Stop (6004 + 2000 + priority 3003) -> RESUME -> new MOVE accepted!
+	testutil.Eventually(t, 3*time.Second, func() bool {
+		d, _ := reg.Get(ref.ID)
+		return d.Telemetry != nil && d.Telemetry.JobState == "RUNNING"
+	}, "running before E-Stop")
+	res, err := sup.Trigger(ctx, "test-estop-then-move")
+	if err != nil || !res.Complete || res.Stopped != 1 {
+		t.Fatalf("E-Stop result = %+v err=%v", res, err)
+	}
+	if ack := sendAndWaitAck(t, hub, ref, acks, canonical.Command{Type: canonical.CmdResume}); !ack.Accepted {
+		t.Fatalf("RESUME after E-Stop: %+v", ack)
+	}
+	if ack := sendAndWaitAck(t, hub, ref, acks, canonical.Command{Type: canonical.CmdMove, Params: map[string]any{"locationId": "LOC-NEAR"}}); !ack.Accepted {
+		t.Fatalf("(b) MOVE after E-Stop + RESUME rejected: %+v", ack)
+	}
+
+	// (d) Wait for short move to COMPLETED(4) -> new MOVE accepted!
+	testutil.Eventually(t, 6*time.Second, func() bool {
+		d, _ := reg.Get(ref.ID)
+		return d.Telemetry != nil && d.Telemetry.JobState == "COMPLETED" && d.Telemetry.Stopped
+	}, "short MOVE reaches COMPLETED(4)")
+	if ack := sendAndWaitAck(t, hub, ref, acks, canonical.Command{Type: canonical.CmdMove, Params: map[string]any{"locationId": "LOC-FAR"}}); !ack.Accepted {
+		t.Fatalf("(d) MOVE after COMPLETED rejected: %+v", ack)
+	}
+
+	// --- Mode 2A: Fault-injected 1100/1110 desync where 3003 CAN clean stale legs ---
+	sim.postAdmin(t, "/sim/api/faults/task-desync", `{"desync_stop_legs": true, "sticky_active_legs": false}`)
+	// Stop via Admin API (calls StopRobot 2000 without 3003 -> 1100=Canceled(6), 1110 leg=Running(2)!).
+	sim.postAdmin(t, "/sim/api/navigate", `{"action": "stop"}`)
+	testutil.Eventually(t, 3*time.Second, func() bool {
+		return sim.getState(t).State.TaskStatus == seer.TaskStatusCanceled
+	}, "simulator 1100 reports Canceled(6) while 1110 retains stale leg(2)")
+
+	// Adapter MUST detect 1100/1110 mismatch, send 3003, re-read until clean + is_stop=true, and accept MOVE!
+	if ack := sendAndWaitAck(t, hub, ref, acks, canonical.Command{Type: canonical.CmdMove, Params: map[string]any{"locationId": "LOC-MID"}}); !ack.Accepted {
+		t.Fatalf("desync mode 2A (cleanable by 3003) rejected MOVE: %+v", ack)
+	}
+
+	// --- Mode 2B: Fault-injected sticky 1100/1110 desync where 3003 CANNOT clean stale legs ---
+	sim.postAdmin(t, "/sim/api/faults/task-desync", `{"desync_stop_legs": true, "sticky_active_legs": true}`)
+	sim.postAdmin(t, "/sim/api/navigate", `{"action": "stop"}`)
+	testutil.Eventually(t, 3*time.Second, func() bool {
+		return sim.getState(t).State.TaskStatus == seer.TaskStatusCanceled
+	}, "simulator in sticky desync state")
+
+	ack := sendAndWaitAck(t, hub, ref, acks, canonical.Command{Type: canonical.CmdMove, Params: map[string]any{"locationId": "LOC-FAR"}})
+	if ack.Accepted || !strings.Contains(ack.Reason, "1100:") || !strings.Contains(ack.Reason, "1110:") {
+		t.Fatalf("desync mode 2B (sticky) ack = %+v, want rejection containing both 1100 and 1110 states", ack)
+	}
+}
