@@ -16,6 +16,9 @@ import (
 const (
 	// DefaultPollInterval defines the periodic status polling cadence (200 ms = 5 Hz).
 	DefaultPollInterval = 200 * time.Millisecond
+	// DefaultEmergencyPollInterval defines the slow periodic 1012 (ReqEmergency) read cadence
+	// even when 1100 reports no emergency flag (1 s = 1 Hz).
+	DefaultEmergencyPollInterval = 1 * time.Second
 	// DefaultStaleAfter defines the silence duration after which telemetry is flagged Stale=true.
 	DefaultStaleAfter = 2 * time.Second
 
@@ -37,9 +40,10 @@ var (
 
 // AdapterConfig configures one SEER AMR canonical adapter instance.
 type AdapterConfig struct {
-	Ref          canonical.DeviceRef
-	PollInterval time.Duration // Default: DefaultPollInterval (200 ms = 5 Hz)
-	StaleAfter   time.Duration // Default: DefaultStaleAfter (2000 ms)
+	Ref                   canonical.DeviceRef
+	PollInterval          time.Duration // Default: DefaultPollInterval (200 ms = 5 Hz)
+	EmergencyPollInterval time.Duration // Default: DefaultEmergencyPollInterval (1000 ms = 1 Hz)
+	StaleAfter            time.Duration // Default: DefaultStaleAfter (2000 ms)
 }
 
 // Adapter bridges one SEER/RBK AMR controller to adaptersdk.Adapter.
@@ -62,6 +66,11 @@ type Adapter struct {
 	hasSnap        bool
 	snap           StatusAll1
 	lastPollOK     time.Time
+	hasEm          bool
+	emValid        bool
+	em             EmergencyResp
+	lastEmOK       time.Time
+	lastEmAttempt  time.Time
 	wasConnected   bool
 	hasOnlineState bool
 	lastOnline     bool
@@ -93,6 +102,9 @@ func NewAdapter(cfg AdapterConfig, client Transport, bindings StationResolver, s
 	}
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = DefaultPollInterval
+	}
+	if cfg.EmergencyPollInterval <= 0 {
+		cfg.EmergencyPollInterval = DefaultEmergencyPollInterval
 	}
 	if cfg.StaleAfter <= 0 {
 		cfg.StaleAfter = DefaultStaleAfter
@@ -213,7 +225,27 @@ func (a *Adapter) PollOnce(ctx context.Context) {
 		}
 		return
 	}
-	a.recordStatus(st)
+
+	// Read 1012 (ReqEmergency) whenever:
+	//  - emergency status is unknown/failed/expired, OR
+	//  - any E-Stop flag is active on 1100 or adapter latch (keeps 1100+1012 atomic -> zero flicker), OR
+	//  - the slow periodic interval (~1 s) has elapsed even when 1100 reports nothing.
+	now := a.now()
+	latched := a.state.SoftEStopLatched()
+	a.mu.Lock()
+	emFresh := a.hasEm && a.emValid && now.Sub(a.lastEmOK) <= a.emergencyStaleAfter()
+	needEm := !emFresh || st.Emergency || st.DriverEmc || latched || a.lastEmAttempt.IsZero() || now.Sub(a.lastEmAttempt) >= a.cfg.EmergencyPollInterval
+	a.mu.Unlock()
+
+	if needEm {
+		em, emErr := a.client.EmergencyStatus(ctx)
+		if emErr != nil && !errors.Is(emErr, ErrBackoffWait) {
+			a.log.Warn("SEER emergency status (1012) poll failed", "err", emErr)
+		}
+		a.recordStatusAndEmergency(st, em, emErr)
+	} else {
+		a.recordStatus(st)
+	}
 
 	// If an unresolved UNKNOWN command exists, query 1110 (TaskStatus) to reconcile.
 	if _, hasUnk := a.state.PendingUnknown(); hasUnk {
@@ -228,7 +260,8 @@ func (a *Adapter) PollOnce(ctx context.Context) {
 }
 
 func (a *Adapter) syncOnConnect(ctx context.Context) {
-	// 1. Read robot task status (1110) FIRST on (re)connect; NEVER auto-resend motion.
+	// 1. Read robot task status (1110), full status (1100), and emergency breakdown (1012)
+	//    on (re)connect; NEVER auto-resend motion.
 	ts, err := a.client.TaskStatus(ctx)
 	if err != nil {
 		if !errors.Is(err, ErrBackoffWait) {
@@ -241,13 +274,28 @@ func (a *Adapter) syncOnConnect(ctx context.Context) {
 		a.log.Warn("SEER reconnect StatusAll1(1100) failed", "err", err)
 		return
 	}
+	em, emErr := a.client.EmergencyStatus(ctx)
+	if emErr != nil {
+		a.log.Warn("SEER reconnect EmergencyStatus(1012) failed", "err", emErr)
+	}
+
+	now := a.now()
 	a.mu.Lock()
 	a.lastTask = ts
 	a.hasTask = true
 	a.snap = st
 	a.hasSnap = true
-	a.lastPollOK = a.now()
+	a.lastPollOK = now
 	a.wasConnected = true
+	a.lastEmAttempt = now
+	if emErr == nil {
+		a.em = em
+		a.hasEm = true
+		a.emValid = true
+		a.lastEmOK = now
+	} else {
+		a.emValid = false
+	}
 	a.mu.Unlock()
 
 	// Reconcile any unresolved write-ahead UNKNOWN command against 1110 before allowing new MOVE.
@@ -299,6 +347,50 @@ func (a *Adapter) recordStatus(st StatusAll1) {
 	a.mu.Unlock()
 }
 
+func (a *Adapter) recordEmergency(em EmergencyResp, emErr error) {
+	now := a.now()
+	a.mu.Lock()
+	a.lastEmAttempt = now
+	if emErr == nil {
+		a.em = em
+		a.hasEm = true
+		a.emValid = true
+		a.lastEmOK = now
+	} else {
+		a.emValid = false
+	}
+	a.mu.Unlock()
+}
+
+// recordStatusAndEmergency commits 1100 and 1012 atomically under one lock so Snapshot()
+// never observes a new 1100 combined emergency flag paired with a stale 1012 snapshot (zero flicker).
+func (a *Adapter) recordStatusAndEmergency(st StatusAll1, em EmergencyResp, emErr error) {
+	now := a.now()
+	a.mu.Lock()
+	a.snap = st
+	a.hasSnap = true
+	a.lastPollOK = now
+	a.wasConnected = true
+	a.lastEmAttempt = now
+	if emErr == nil {
+		a.em = em
+		a.hasEm = true
+		a.emValid = true
+		a.lastEmOK = now
+	} else {
+		a.emValid = false
+	}
+	a.mu.Unlock()
+}
+
+func (a *Adapter) emergencyStaleAfter() time.Duration {
+	minWindow := 2 * a.cfg.EmergencyPollInterval
+	if a.cfg.StaleAfter > minWindow {
+		return a.cfg.StaleAfter
+	}
+	return minWindow
+}
+
 // EmergencyStop implements adaptersdk.Adapter.
 // Persists the software E-Stop latch atomically (with fsync), sends SEER 6004(true)
 // and 2000(StopRobot) immediately first, refreshes 1100 so Stopped is reported without delay,
@@ -316,8 +408,15 @@ func (a *Adapter) EmergencyStop() error {
 	if a.client.IsConnected() {
 		softErr = a.client.SoftEmergency(ctx, true)
 		stopErr = a.client.StopRobot(ctx)
-		if st, err := a.client.StatusAll1(ctx); err == nil {
-			a.recordStatus(st)
+		// Read 1100 and 1012 together and commit atomically so the very first post-E-Stop
+		// Snapshot() reports SOFT_ESTOP (not HARDWARE_ESTOP) with zero flicker, while 3003
+		// runs asynchronously on the priority channel.
+		st, stErr := a.client.StatusAll1(ctx)
+		em, emErr := a.client.EmergencyStatus(ctx)
+		if stErr == nil {
+			a.recordStatusAndEmergency(st, em, emErr)
+		} else {
+			a.recordEmergency(em, emErr)
 		}
 		a.bgWg.Add(1)
 		go a.cancelAfterEStop()
@@ -441,31 +540,41 @@ func (a *Adapter) execResume(ctx context.Context) error {
 	if !a.client.IsConnected() {
 		return ErrDisconnected
 	}
-	a.mu.Lock()
-	snapSoft := a.hasSnap && a.snap.SoftEmc
-	a.mu.Unlock()
 
-	if a.state.SoftEStopLatched() || snapSoft {
-		// Release ONLY software E-Stop (6004 false), then explicitly query 1012 (ReqEmergency)
-		// and NEVER assume hardware E-Stop has been cleared!
+	// Always query 1012 (ReqEmergency) BEFORE allowing RESUME:
+	// - If 1012 fails, reject RESUME (emergency state unknown; never assume safe to clear).
+	// - If hardware E-Stop (emergency or driver_emc) is active, reject RESUME with clear reason
+	//   even when the adapter was not previously latched in software E-Stop!
+	em, err := a.client.EmergencyStatus(ctx)
+	a.recordEmergency(em, err)
+	if err != nil {
+		return fmt.Errorf("seer: cannot verify emergency status (1012); RESUME rejected until 1012 succeeds: %w", err)
+	}
+	if em.HardwareEStopActive() {
+		return fmt.Errorf("seer: hardware emergency stop still active (1012: emergency=%v driver_emc=%v); clear physical E-Stop before RESUME", em.Emergency, em.DriverEmc)
+	}
+
+	if a.state.SoftEStopLatched() || em.SoftEmc {
+		// Release ONLY software E-Stop (6004 false), then re-query 1012 to confirm!
 		if err := a.client.SoftEmergency(ctx, false); err != nil {
 			return err
 		}
-		em, err := a.client.EmergencyStatus(ctx)
+		em2, err := a.client.EmergencyStatus(ctx)
+		a.recordEmergency(em2, err)
 		if err != nil {
 			return fmt.Errorf("seer: verify emergency status (1012) after soft E-Stop release: %w", err)
 		}
-		if em.HardwareEStopActive() {
-			return fmt.Errorf("seer: hardware emergency stop still active (1012: emergency=%v driver_emc=%v); clear physical E-Stop before RESUME", em.Emergency, em.DriverEmc)
+		if em2.HardwareEStopActive() {
+			return fmt.Errorf("seer: hardware emergency stop still active (1012: emergency=%v driver_emc=%v); clear physical E-Stop before RESUME", em2.Emergency, em2.DriverEmc)
 		}
-		if em.SoftEmc {
+		if em2.SoftEmc {
 			return errors.New("seer: robot soft_emc remained active after 6004(false)")
 		}
 		if err := a.state.SetSoftEStopLatched(false); err != nil {
 			return fmt.Errorf("seer: persist E-Stop clear: %w", err)
 		}
 		if st, err := a.client.StatusAll1(ctx); err == nil {
-			a.recordStatus(st)
+			a.recordStatusAndEmergency(st, em2, nil)
 		}
 		return nil
 	}
@@ -540,6 +649,7 @@ func (a *Adapter) execMove(ctx context.Context, cmd canonical.Command) error {
 
 	// Verify hardware & software E-Stop flags via 1012 before dispatching motion.
 	em, err := a.client.EmergencyStatus(ctx)
+	a.recordEmergency(em, err)
 	if err != nil {
 		return fmt.Errorf("seer: read emergency status (1012) before MOVE: %w", err)
 	}
@@ -630,10 +740,19 @@ func (a *Adapter) Snapshot() canonical.Telemetry {
 
 	a.mu.Lock()
 	hasSnap, snap, lastPoll := a.hasSnap, a.snap, a.lastPollOK
+	hasEm, emValid, em, lastEmOK := a.hasEm, a.emValid, a.em, a.lastEmOK
 	a.mu.Unlock()
 
 	now := a.now()
 	stale := hasSnap && now.Sub(lastPoll) > a.cfg.StaleAfter
+	emFresh := hasEm && emValid && now.Sub(lastEmOK) <= a.emergencyStaleAfter()
+
+	// Emergency classification uses 1012 (ReqEmergency) as authoritative source because
+	// 1100 combines hardware emergency and software soft_emc into one "emergency" bit.
+	// Priority: HARDWARE_ESTOP (emergency or driver_emc) > ESTOP_STATUS_UNKNOWN (1012 failed/expired) > SOFT_ESTOP.
+	hwEStop := (emFresh && em.HardwareEStopActive()) || snap.DriverEmc
+	softEStop := latched || (emFresh && em.SoftEmc)
+	anyEStopSignal := latched || snap.Emergency || snap.DriverEmc || (emFresh && (em.HardwareEStopActive() || em.SoftEmc))
 
 	t := canonical.Telemetry{
 		DeviceID: a.cfg.Ref.ID,
@@ -683,13 +802,24 @@ func (a *Adapter) Snapshot() canonical.Telemetry {
 		t.Stopped = false
 		t.Status = canonical.StatusError
 		t.ErrorCode = "TELEMETRY_STALE"
-	case latched || snap.Emergency || snap.DriverEmc || snap.SoftEmc:
+	case hwEStop:
 		t.Status = canonical.StatusEStop
-		if snap.Emergency || snap.DriverEmc {
-			t.ErrorCode = "HARDWARE_ESTOP"
+		t.ErrorCode = "HARDWARE_ESTOP"
+	case !emFresh:
+		// 1012 read failed or expired -> NEVER falsely report SOFT_ESTOP!
+		if anyEStopSignal {
+			t.Status = canonical.StatusEStop
 		} else {
-			t.ErrorCode = "SOFT_ESTOP"
+			t.Status = canonical.StatusError
 		}
+		t.ErrorCode = "ESTOP_STATUS_UNKNOWN"
+	case softEStop:
+		t.Status = canonical.StatusEStop
+		t.ErrorCode = "SOFT_ESTOP"
+	case snap.Emergency:
+		// 1100 reports emergency=true while fresh 1012 reports all false (contradictory).
+		t.Status = canonical.StatusEStop
+		t.ErrorCode = "ESTOP_STATUS_UNKNOWN"
 	case len(snap.Fatals) > 0 || len(snap.Errors) > 0:
 		t.Status = canonical.StatusError
 		t.ErrorCode = snap.FirstAlarmCode()

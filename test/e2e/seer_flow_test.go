@@ -309,6 +309,8 @@ func (r *fakeSEERRobot) dispatch(reqID uint16, body []byte) []byte {
 		r.softCount++
 		r.emergency.SoftEmc = req.Status
 		r.status.SoftEmc = req.Status
+		// Mirror real SEER 1100 combined emergency flag (s.Emergency || s.SoftEmc).
+		r.status.Emergency = r.emergency.Emergency || req.Status
 		if req.Status {
 			r.status.IsStop = true
 			r.status.VX, r.status.VY, r.status.W = 0, 0, 0

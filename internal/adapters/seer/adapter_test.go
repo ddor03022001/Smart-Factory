@@ -32,6 +32,7 @@ type fakeTransport struct {
 	emCalls       int
 	moveErr     error
 	statusErr   error
+	emErr       error
 	onPureFixed func(target string) error
 	onCancel    func(ctx context.Context) error
 	onTaskRead  func()
@@ -105,6 +106,9 @@ func (f *fakeTransport) EmergencyStatus(context.Context) (EmergencyResp, error) 
 		return EmergencyResp{}, ErrDisconnected
 	}
 	f.emCalls++
+	if f.emErr != nil {
+		return EmergencyResp{}, f.emErr
+	}
 	return f.emergency, nil
 }
 
@@ -216,6 +220,8 @@ func (f *fakeTransport) SoftEmergency(_ context.Context, active bool) error {
 	}
 	f.emergency.SoftEmc = active
 	f.status.SoftEmc = active
+	// Mirror real SEER 1100 combined emergency flag (s.Emergency || s.SoftEmc).
+	f.status.Emergency = f.emergency.Emergency || active
 	if active {
 		f.status.IsStop = true
 		f.status.VX, f.status.VY, f.status.W = 0, 0, 0
@@ -910,5 +916,179 @@ func TestAdapterStructuredLoggingCommandsAndOnlineTransitionsNoPollSpam(t *testi
 	}
 	if !sawOffline || !sawOnline {
 		t.Fatalf("missing offline/online transition INFO logs: offline=%v online=%v records=%+v", sawOffline, sawOnline, capH.snapshot())
+	}
+}
+
+func TestAdapterEmergencyClassificationAll6CasesAndSlow1012Poll(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	bindings, _ := NewStaticBindings(map[string]string{"LOC-B": "LM7"})
+	tr := newFakeTransport()
+	ad := testAdapter(t, tr, statePath, bindings)
+	fakeNow := time.Date(2026, 12, 22, 9, 0, 0, 0, time.UTC)
+	ad.now = func() time.Time { return fakeNow }
+	ctx := context.Background()
+
+	// --- Case 1: Soft E-Stop ONLY (startup latch AND after EmergencyStop 6004+2000) ---
+	ad.PollOnce(ctx)
+	if snap := ad.Snapshot(); snap.Status != canonical.StatusEStop || snap.ErrorCode != "SOFT_ESTOP" {
+		t.Fatalf("case 1a (startup latch) snapshot = %+v, want ESTOP / SOFT_ESTOP", snap)
+	}
+	if err := ad.Execute(ctx, canonical.Command{CommandID: "r1", DeviceID: "VAMR-001", Type: canonical.CmdResume}); err != nil {
+		t.Fatalf("RESUME startup latch: %v", err)
+	}
+	if err := ad.EmergencyStop(); err != nil {
+		t.Fatalf("EmergencyStop: %v", err)
+	}
+	// Note: tr.SoftEmergency sets 1100 status.Emergency=true (combined!) while 1012 has emergency=false, soft_emc=true.
+	if snap := ad.Snapshot(); snap.Status != canonical.StatusEStop || snap.ErrorCode != "SOFT_ESTOP" {
+		t.Fatalf("case 1b (after 6004+2000) snapshot = %+v, want ESTOP / SOFT_ESTOP (not HARDWARE_ESTOP)", snap)
+	}
+
+	// --- Case 6a: No flicker during soft E-Stop across repeated polls & concurrent Snapshot() reads ---
+	stopSample := make(chan struct{})
+	flickerCh := make(chan string, 1)
+	var sampleWg sync.WaitGroup
+	sampleWg.Add(1)
+	go func() {
+		defer sampleWg.Done()
+		for {
+			select {
+			case <-stopSample:
+				return
+			default:
+				if code := ad.Snapshot().ErrorCode; code != "SOFT_ESTOP" {
+					select {
+					case flickerCh <- code:
+					default:
+					}
+				}
+			}
+		}
+	}()
+	for i := 0; i < 20; i++ {
+		ad.PollOnce(ctx)
+	}
+	close(stopSample)
+	sampleWg.Wait()
+	select {
+	case bad := <-flickerCh:
+		t.Fatalf("case 6a: label flickered during soft E-Stop: got %q, want always SOFT_ESTOP", bad)
+	default:
+	}
+
+	// --- Case 3: Both soft latched AND hardware E-Stop active -> HARDWARE_ESTOP wins ---
+	tr.mu.Lock()
+	tr.emergency.Emergency = true
+	tr.status.Emergency = true
+	tr.mu.Unlock()
+	ad.PollOnce(ctx)
+	if snap := ad.Snapshot(); snap.Status != canonical.StatusEStop || snap.ErrorCode != "HARDWARE_ESTOP" {
+		t.Fatalf("case 3 (both soft+hard) snapshot = %+v, want ESTOP / HARDWARE_ESTOP", snap)
+	}
+
+	// --- Case 5a: RESUME rejected while hardware E-Stop is active (when also latched soft) ---
+	if err := ad.Execute(ctx, canonical.Command{CommandID: "r-hw-both", DeviceID: "VAMR-001", Type: canonical.CmdResume}); err == nil || !strings.Contains(err.Error(), "hardware emergency stop") {
+		t.Fatalf("case 5a RESUME err = %v, want hardware emergency stop rejection", err)
+	}
+
+	// --- Case 6b: No flicker during hardware E-Stop ---
+	for i := 0; i < 15; i++ {
+		ad.PollOnce(ctx)
+		if snap := ad.Snapshot(); snap.ErrorCode != "HARDWARE_ESTOP" {
+			t.Fatalf("case 6b: label flickered during hardware E-Stop at poll %d: %+v", i, snap)
+		}
+	}
+
+	// Clear hardware E-Stop and release soft E-Stop -> back to IDLE.
+	tr.mu.Lock()
+	tr.emergency.Emergency = false
+	tr.status.Emergency = tr.emergency.SoftEmc
+	tr.mu.Unlock()
+	if err := ad.Execute(ctx, canonical.Command{CommandID: "r-clear", DeviceID: "VAMR-001", Type: canonical.CmdResume}); err != nil {
+		t.Fatalf("RESUME after hw cleared: %v", err)
+	}
+	if snap := ad.Snapshot(); snap.Status != canonical.StatusIdle || snap.ErrorCode != "" {
+		t.Fatalf("after RESUME clear snapshot = %+v, want IDLE", snap)
+	}
+
+	// --- Slow ~1s periodic 1012 poll even when 1100 reports nothing ---
+	tr.mu.Lock()
+	emBefore := tr.emCalls
+	tr.mu.Unlock()
+	for i := 0; i < 4; i++ {
+		fakeNow = fakeNow.Add(200 * time.Millisecond) // total +800ms < 1s
+		ad.PollOnce(ctx)
+	}
+	tr.mu.Lock()
+	emMid := tr.emCalls
+	tr.mu.Unlock()
+	if emMid != emBefore {
+		t.Fatalf("expected no extra 1012 calls before 1s interval: before=%d mid=%d", emBefore, emMid)
+	}
+
+	// --- Case 2: Hardware E-Stop ONLY while NOT latched soft (even if 1100 reports nothing yet!) ---
+	tr.mu.Lock()
+	tr.emergency.Emergency = true
+	tr.status.Emergency = false // simulate 1100 reporting nothing; slow 1s 1012 poll MUST still catch it!
+	tr.mu.Unlock()
+	fakeNow = fakeNow.Add(250 * time.Millisecond) // total +1050ms >= 1s
+	ad.PollOnce(ctx)
+	tr.mu.Lock()
+	emAfter := tr.emCalls
+	tr.mu.Unlock()
+	if emAfter != emBefore+1 {
+		t.Fatalf("expected 1 slow periodic 1012 call at >=1s: before=%d after=%d", emBefore, emAfter)
+	}
+	if snap := ad.Snapshot(); snap.Status != canonical.StatusEStop || snap.ErrorCode != "HARDWARE_ESTOP" {
+		t.Fatalf("case 2 (hard only, unlatched) snapshot = %+v, want ESTOP / HARDWARE_ESTOP", snap)
+	}
+
+	// --- Case 5b: RESUME rejected with clear hardware reason even when NOT latched soft ---
+	if err := ad.Execute(ctx, canonical.Command{CommandID: "r-hw-only", DeviceID: "VAMR-001", Type: canonical.CmdResume}); err == nil || !strings.Contains(err.Error(), "hardware emergency stop") {
+		t.Fatalf("case 5b RESUME (unlatched + hard E-Stop) err = %v, want hardware emergency stop rejection", err)
+	}
+
+	// Clear physical emergency -> back to IDLE -> trigger soft E-Stop to test 1012 failure/expiry!
+	tr.mu.Lock()
+	tr.emergency.Emergency = false
+	tr.status.Emergency = false
+	tr.mu.Unlock()
+	fakeNow = fakeNow.Add(1100 * time.Millisecond)
+	ad.PollOnce(ctx)
+	if snap := ad.Snapshot(); snap.Status != canonical.StatusIdle {
+		t.Fatalf("expected IDLE after hardware E-Stop cleared: %+v", snap)
+	}
+
+	// --- Case 4: 1012 read error OR expiry -> NEVER reports SOFT_ESTOP; reports ESTOP_STATUS_UNKNOWN & rejects RESUME ---
+	if err := ad.EmergencyStop(); err != nil {
+		t.Fatalf("EmergencyStop for case 4: %v", err)
+	}
+	// 4a: 1012 returns an error on poll -> ESTOP_STATUS_UNKNOWN (never SOFT_ESTOP) and RESUME rejected!
+	tr.mu.Lock()
+	tr.emErr = errors.New("1012 read timeout")
+	tr.mu.Unlock()
+	ad.PollOnce(ctx)
+	if snap := ad.Snapshot(); snap.Status != canonical.StatusEStop || snap.ErrorCode != "ESTOP_STATUS_UNKNOWN" {
+		t.Fatalf("case 4a (1012 read error) snapshot = %+v, want ESTOP / ESTOP_STATUS_UNKNOWN", snap)
+	}
+	if err := ad.Execute(ctx, canonical.Command{CommandID: "r-1012-err", DeviceID: "VAMR-001", Type: canonical.CmdResume}); err == nil || !strings.Contains(err.Error(), "1012") {
+		t.Fatalf("case 4a RESUME while 1012 failing err = %v, want rejection citing 1012", err)
+	}
+
+	// 4b: Recover 1012 -> SOFT_ESTOP; then expire 1012 timestamp while keeping 1100 fresh -> ESTOP_STATUS_UNKNOWN!
+	tr.mu.Lock()
+	tr.emErr = nil
+	tr.mu.Unlock()
+	ad.PollOnce(ctx)
+	if snap := ad.Snapshot(); snap.ErrorCode != "SOFT_ESTOP" {
+		t.Fatalf("expected SOFT_ESTOP after 1012 recovery: %+v", snap)
+	}
+	// Simulate 1012 having expired (> emergencyStaleAfter) while 1100 is fresh.
+	ad.mu.Lock()
+	ad.lastEmOK = fakeNow.Add(-ad.emergencyStaleAfter() - time.Millisecond)
+	ad.mu.Unlock()
+	if snap := ad.Snapshot(); snap.ErrorCode != "ESTOP_STATUS_UNKNOWN" {
+		t.Fatalf("case 4b (1012 expired) snapshot = %+v, want ESTOP_STATUS_UNKNOWN (never SOFT_ESTOP)", snap)
 	}
 }

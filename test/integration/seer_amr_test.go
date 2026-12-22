@@ -487,7 +487,8 @@ func TestSEERAMRLifecycleAndFaultInjection(t *testing.T) {
 		return d.Telemetry != nil && d.Telemetry.Status == canonical.StatusIdle
 	}, "unblocked returns to IDLE")
 
-	// 9. Zone E-Stop + Hardware E-Stop (driver_emc=true): RESUME MUST be rejected until driver_emc clears!
+	// 9. Zone E-Stop (6004+2000): real simulator 1100 combines emergency=s.Emergency||s.SoftEmc,
+	//    so adapter MUST consult 1012 and report SOFT_ESTOP (not HARDWARE_ESTOP)!
 	res, err := sup.Trigger(ctx, "integration-estop")
 	if err != nil {
 		t.Fatalf("sup.Trigger: %v", err)
@@ -495,6 +496,12 @@ func TestSEERAMRLifecycleAndFaultInjection(t *testing.T) {
 	if !res.Complete || res.Stopped != 1 {
 		t.Fatalf("safety result = %+v", res)
 	}
+	testutil.Eventually(t, 3*time.Second, func() bool {
+		d, _ := reg.Get(ref.ID)
+		return d.Telemetry != nil && d.Telemetry.Status == canonical.StatusEStop && d.Telemetry.ErrorCode == "SOFT_ESTOP"
+	}, "SOFT_ESTOP reflected after Zone E-Stop despite combined 1100 emergency flag")
+
+	// Hardware E-Stop (driver_emc=true) while soft E-Stop is active -> HARDWARE_ESTOP wins & RESUME rejected!
 	sim.postAdmin(t, "/sim/api/faults/emergency", `{"driver_emc": true}`)
 	testutil.Eventually(t, 3*time.Second, func() bool {
 		d, _ := reg.Get(ref.ID)
@@ -512,6 +519,21 @@ func TestSEERAMRLifecycleAndFaultInjection(t *testing.T) {
 	if ack := sendAndWaitAck(t, hub, ref, acks, canonical.Command{Type: canonical.CmdResume}); !ack.Accepted {
 		t.Fatalf("RESUME after driver_emc cleared rejected: %+v", ack)
 	}
+
+	// Physical emergency button while NOT latched in soft E-Stop -> HARDWARE_ESTOP & RESUME rejected!
+	sim.postAdmin(t, "/sim/api/faults/emergency", `{"emergency": true}`)
+	testutil.Eventually(t, 3*time.Second, func() bool {
+		d, _ := reg.Get(ref.ID)
+		return d.Telemetry != nil && d.Telemetry.Status == canonical.StatusEStop && d.Telemetry.ErrorCode == "HARDWARE_ESTOP"
+	}, "HARDWARE_ESTOP reflected on physical emergency button while unlatched")
+	if ack := sendAndWaitAck(t, hub, ref, acks, canonical.Command{Type: canonical.CmdResume}); ack.Accepted || !strings.Contains(ack.Reason, "hardware emergency stop") {
+		t.Fatalf("RESUME on unlatched physical emergency ack = %+v, want hardware emergency stop rejection", ack)
+	}
+	sim.postAdmin(t, "/sim/api/faults/emergency", `{"emergency": false}`)
+	testutil.Eventually(t, 3*time.Second, func() bool {
+		d, _ := reg.Get(ref.ID)
+		return d.Telemetry != nil && d.Telemetry.Status == canonical.StatusIdle
+	}, "returns to IDLE after physical emergency cleared")
 }
 
 func TestSEERAMRRestartMidMissionCorruptStateAndDuplicateAcrossRestart(t *testing.T) {
